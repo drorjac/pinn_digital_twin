@@ -2,11 +2,15 @@
 # # Chapter 5 · Physics-informed neural networks (PINNs): 1D and 2D twins
 # 1D and 2D · training takes about 13 + 5 min on a laptop CPU
 #
-# Every twin so far had a **solver on a grid** at its heart. A PINN takes a different route: the
-# field itself is a neural network $u_\theta(x,t)$, a smooth function you can evaluate anywhere.
-# It is trained so that it **satisfies the PDE and matches the sensors at the same time**. Unknown
-# physical constants simply become extra trainable numbers, so the same training does
-# reconstruction **and** calibration.
+# **In plain words.** Every twin so far had a simulator that steps the field forward on a grid.
+# Here the field is instead one flexible formula with many adjustable knobs: a neural network. We
+# turn the knobs until the formula obeys the physics and agrees with the sensors at the same time.
+# A physical constant we don't know becomes one more knob, so the same fit also calibrates the
+# model. This helps most when the starting state is unknown or the data are scattered.
+#
+# The network is written $u_\theta(x,t)$: a smooth function of position $x$ and time $t$ whose
+# shape is set by its weights $\theta$ (a long list of numbers). It can be evaluated anywhere, not
+# only on grid points.
 #
 # | Part | Problem | What the PINN does |
 # |---|---|---|
@@ -14,11 +18,22 @@
 # | **A** | 1D Burgers equation (a near-shock) | forward solve, diagnostics, find the viscosity from 10 sensors |
 # | **B** | 2D puff in a flowing channel | reconstruct the field, identify κ and the velocity, forecast, find the release point |
 #
-# Builds on Chapters 1–3, and basic PyTorch (tensors, `.backward()`).
+# Builds on Chapters 1–3 and basic PyTorch (tensors, `.backward()`). The cooling-coffee ODE and
+# least squares are in Chapter 0.
 #
-# The loss function is a weighted sum of "how wrong" each piece is:
+# Training minimises a **loss**, one number that says how wrong the network is. It is a weighted
+# sum of four pieces:
 #
 # $$\mathcal L(\theta) = \underbrace{\tfrac{1}{N_r}\textstyle\sum |\mathcal R[u_\theta](x_i,t_i)|^2}_{\text{physics}} + w_0\underbrace{\tfrac{1}{N_0}\textstyle\sum|u_\theta(x,0)-u_0|^2}_{\text{initial condition}} + w_b\underbrace{\tfrac{1}{N_b}\textstyle\sum|u_\theta(\text{boundary})|^2}_{\text{boundaries}} + w_d\underbrace{\tfrac{1}{N_d}\textstyle\sum|u_\theta(x_j,t_j)-y_j|^2}_{\text{sensors}}$$
+#
+# * $\mathcal R[u_\theta]$ is the **PDE residual**: put the network into the equation, move all
+#   terms to one side, and measure how far it is from zero. It is checked at $N_r$
+#   **collocation points** $(x_i,t_i)$, random places where we ask the physics to hold.
+# * The other terms compare the network with the initial state $u_0$ at $N_0$ points, with the
+#   boundary values (zero here) at $N_b$ points, and with $N_d$ sensor readings $y_j$.
+# * The weights $w_0, w_b, w_d$ set how much each piece counts.
+#
+# Part 0 builds this up one piece at a time.
 
 # %%
 import sys; sys.path.insert(0, "..")
@@ -40,9 +55,71 @@ torch.set_num_threads(max(1, torch.get_num_threads()))
 # ---
 # # Part 0 · The PINN idea in one minute
 #
-# ## 0.1 Autograd: derivatives of a network, exactly
-# The PDE residual needs $u_t$, $u_x$, $u_{xx}$ of the *network*. PyTorch's autograd computes them
-# exactly by applying the chain rule through every layer. Sanity check on $y = x^3$:
+# ## 0.1 A neural network is a function with knobs
+# The smallest network has one hidden unit and three weights $w, b, a$:
+# $$u(t) = a\,\tanh(w\,t + b).$$
+# $\tanh$ is a smooth S-shaped curve that goes from −1 to +1. The weights stretch, shift and scale
+# it. With $w=-1$, $b=0.5$, $a=2$, at $t=0$ you get $2\tanh(0.5) = 0.924$ by hand.
+
+# %%
+ex_t = np.array([0.0, 0.5, 1.0, 2.0])
+for ex_w, ex_b, ex_a in [(-1.0, 0.5, 2.0), (-3.0, 1.0, 1.0)]:
+    ex_u = ex_a * np.tanh(ex_w * ex_t + ex_b)
+    print(f"w={ex_w:+.0f}, b={ex_b:.1f}, a={ex_a:.0f}:  u(t) at t = {ex_t} ->", np.round(ex_u, 3))
+
+ex_tt = np.linspace(0, 2, 100)
+fig, ax = plt.subplots(figsize=(6, 2.8))
+for ex_i, (ex_w, ex_b, ex_a) in enumerate([(-1.0, 0.5, 2.0), (-3.0, 1.0, 1.0), (2.0, -2.0, 0.5)]):
+    ax.plot(ex_tt, ex_a * np.tanh(ex_w * ex_tt + ex_b), color=viz.SERIES[ex_i], label=f"w={ex_w:g}, b={ex_b:g}, a={ex_a:g}")
+ax.set(xlabel="t", ylabel="u(t)", title="Same formula, three settings of the 3 weights")
+ax.legend(fontsize=8)
+plt.show()
+
+# %% [markdown]
+# Each weight setting gives a different curve. A real network stacks many such units in layers
+# (each layer computes $\tanh(W\,\text{input} + b)$ for a matrix $W$), so it has hundreds or
+# thousands of weights and can bend into almost any smooth shape. Part 0 uses 2 layers of 24 units;
+# Part A uses 5 layers of 40.
+#
+# ## 0.2 Training: walk downhill on the loss
+# **Gradient descent** changes each weight a little in the direction that lowers the loss:
+# $\theta \leftarrow \theta - \eta\,\partial\mathcal L/\partial\theta$, where $\eta$ is the
+# **learning rate** (step size). One-parameter example: fit $y = a\,x$ to the points
+# $(1,2), (2,4), (3,6)$. The loss is $\mathcal L(a) = \text{mean}\big((a x - y)^2\big)$ and its slope
+# is $\text{mean}\big(2(a x - y)\,x\big)$. The answer is $a = 2$.
+
+# %%
+ex_x, ex_y = np.array([1.0, 2.0, 3.0]), np.array([2.0, 4.0, 6.0])
+ex_a, ex_eta = 0.0, 0.05
+for ex_step in range(8):
+    ex_loss = np.mean((ex_a * ex_x - ex_y) ** 2)
+    ex_slope = np.mean(2 * (ex_a * ex_x - ex_y) * ex_x)
+    print(f"step {ex_step}:  a = {ex_a:.3f}   loss = {ex_loss:7.3f}   slope = {ex_slope:+7.3f}")
+    ex_a = ex_a - ex_eta * ex_slope
+
+# %% [markdown]
+# $a$ moves from 0 towards 2 and the loss shrinks at every step. Training a PINN is the same loop
+# with thousands of weights. Below we use **Adam** (gradient descent with a per-weight adaptive step)
+# and then **L-BFGS** (a method that also uses curvature, for the final polish). An **iteration** is
+# one such step.
+#
+# ## 0.3 Autograd: derivatives of a network, exactly
+# The slopes above, and the PDE residual's $u_t$, $u_x$, $u_{xx}$, are derivatives of the
+# *network*. PyTorch's **autograd** computes them exactly by applying the chain rule through every
+# layer. Smallest check: $y = x^2$ at $x = 3$ has slope $2x = 6$. A finite difference (Chapter 0)
+# gives nearly the same number.
+
+# %%
+ex_x3 = torch.tensor(3.0, requires_grad=True)
+ex_y3 = ex_x3**2
+ex_y3.backward()                                   # fills ex_x3.grad with dy/dx
+print("autograd dy/dx at x=3   :", ex_x3.grad.item())
+print("exact 2x                :", 2 * 3.0)
+print("finite difference, h=1e-3:", ((3.001**2) - (2.999**2)) / 0.002)
+
+# %% [markdown]
+# The same works on a whole vector of inputs at once, and twice in a row for second derivatives.
+# Check on $y = x^3$:
 
 # %%
 xa = torch.linspace(-1, 1, 5, requires_grad=True)
@@ -54,13 +131,44 @@ print("dy/dx   :", dy.detach().numpy(), "  (exact 3x^2)")
 print("d2y/dx2 :", d2y.detach().numpy(), "  (exact 6x)")
 
 # %% [markdown]
-# ## 0.2 A tiny inverse PINN: decay rate from 8 noisy points
-# Take a cooling cup of coffee: $u' = -k\,u$, $u(0) = 1$, with $k$ **unknown**. We have 8 noisy
-# temperature readings. The network $u_\theta(t)$ and the number $k$ are trained **together** on
-# three losses:
+# ## 0.4 What the physics residual measures
+# Take the cooling coffee of Chapter 0: $u' = -k\,u$ with $k = 1.5$. Its residual is
+# $\mathcal R[u] = u' + k\,u$: zero when $u$ obeys the equation, non-zero otherwise. Try it on four
+# known functions, with their derivatives worked out by hand:
+#
+# | candidate $u(t)$ | $u'(t)$ | residual $u' + 1.5\,u$ |
+# |---|---|---|
+# | $e^{-1.5t}$ (the true solution) | $-1.5\,e^{-1.5t}$ | $0$ |
+# | $e^{-t}$ (decays too slowly) | $-e^{-t}$ | $0.5\,e^{-t}$ |
+# | $1 - 1.5\,t$ (a straight line) | $-1.5$ | $-2.25\,t$ |
+# | $2\,e^{-1.5t}$ (right shape, wrong start) | $-3\,e^{-1.5t}$ | $0$ |
+
+# %%
+ex_k = 1.5
+ex_tc = np.linspace(0, 2, 100)                      # 100 collocation times
+ex_cands = {"exp(-1.5t)":  (np.exp(-1.5 * ex_tc),     -1.5 * np.exp(-1.5 * ex_tc)),
+            "exp(-t)":     (np.exp(-ex_tc),           -np.exp(-ex_tc)),
+            "1 - 1.5t":    (1 - 1.5 * ex_tc,          -1.5 * np.ones_like(ex_tc)),
+            "2 exp(-1.5t)": (2 * np.exp(-1.5 * ex_tc), -3 * np.exp(-1.5 * ex_tc))}
+for ex_name, (ex_u, ex_du) in ex_cands.items():
+    ex_res = ex_du + ex_k * ex_u
+    print(f"{ex_name:13s} physics loss mean(R^2) = {np.mean(ex_res**2):.4f}   "
+          f"initial-condition loss (u(0)-1)^2 = {(ex_u[0] - 1)**2:.1f}")
+
+# %% [markdown]
+# The physics loss is zero only for functions that obey the ODE. It cannot tell $e^{-1.5t}$ from
+# $2e^{-1.5t}$, because both obey it: the equation fixes the *shape*, not the starting value. That
+# is why the initial-condition and sensor terms are needed. Together the terms pick out one function.
+#
+# ## 0.5 A tiny inverse PINN: decay rate from 8 noisy points
+# Now $k$ is **unknown**, and we have 8 noisy temperature readings. The network $u_\theta(t)$ and
+# the number $k$ are trained **together** on three losses:
 # * **physics:** $u_\theta' + k\,u_\theta = 0$ at 100 collocation times
 # * **initial condition:** $u_\theta(0) = 1$
-# * **data:** $u_\theta(t_j) \approx y_j$
+# * **data:** $u_\theta(t_j) \approx y_j$, weighted 10×
+#
+# The figure shows the fitted curve against the truth (left), $k$ during training (middle), and the
+# physics and data losses (right).
 
 # %%
 k_true = 1.5
@@ -98,12 +206,11 @@ axes[2].legend()
 plt.show()
 
 # %% [markdown]
-# $k$ climbs from 0.5 to about 1.5. That's the whole PINN recipe. The rest of the
-# chapter applies it to real PDEs, where it gets harder: shocks, many parameters, unknown
-# initial conditions.
+# $k$ climbs from 0.5 to 1.571 (true 1.5). That is the whole PINN recipe. The rest of the chapter
+# applies it to real PDEs, where it gets harder: shocks, many parameters, unknown initial conditions.
 #
-# **Why is $k$ stored as $\log k$?** It keeps $k$ positive and makes the step size relative. It's
-# standard practice for physical constants that span orders of magnitude.
+# **Why is $k$ stored as $\log k$?** It keeps $k$ positive and makes the step size relative. This
+# is standard practice for physical constants that span orders of magnitude.
 
 # %% [markdown]
 # ---
@@ -111,7 +218,10 @@ plt.show()
 #
 # $$u_t + u\,u_x = \nu\,u_{xx},\quad x\in[-1,1],\ t\in[0,1],\quad u(x,0)=-\sin(\pi x),\ u(\pm1,t)=0,\ \nu=0.01/\pi.$$
 #
-# Burgers is a 1D model of nonlinear transport: the $u\,u_x$ term steepens the wave into a near-shock at $x=0$.
+# Burgers is a 1D model of nonlinear transport. $u$ is a speed that also carries itself: the
+# $u\,u_x$ term moves fast parts faster than slow parts, so the wave steepens into a near-jump
+# (a **shock**) at $x=0$. The **viscosity** $\nu$ smooths the jump; here it is small, so the front
+# is very sharp.
 
 # %%
 set_seed(0)                       # same random draws as a fresh run of Part A
@@ -120,8 +230,10 @@ NU = 0.01 / np.pi
 
 # %% [markdown]
 # ## A1. Ground truth via the Cole-Hopf transform
-# Burgers' equation linearises into the heat equation under $u=-2\nu\,\partial_x\log\phi$, which
-# gives an exact integral solution. We evaluate it by quadrature (`dtwin.solvers.burgers_exact`).
+# A change of variable, $u=-2\nu\,\partial_x\log\phi$, turns Burgers' equation into the heat
+# equation, which has an exact integral solution. We evaluate it numerically
+# (`dtwin.solvers.burgers_exact`). Left: $u$ over space ($x$) and time ($t$) as colour. Right:
+# profiles at four times; watch the slope at $x = 0$ steepen.
 
 # %%
 xg, tg = np.linspace(-1, 1, 256), np.linspace(0, 1, 101)
@@ -140,9 +252,14 @@ plt.show()
 
 # %% [markdown]
 # ## A2. Forward PINN
+# "Forward" means $\nu$ and the initial and boundary conditions are known; there are no sensors.
 # * **Network:** 5 hidden layers × 40 tanh units; inputs rescaled to $[-1,1]$ inside the model.
 # * **Collocation points:** 8,000 random $(x,t)$ points where the residual is enforced.
-# * **Optimiser:** Adam to get into the right basin, then L-BFGS to polish (standard practice).
+# * **Loss weights:** initial and boundary terms 10, physics 1.
+# * **Optimiser:** 3,000 Adam steps to get near the answer, then L-BFGS to polish.
+#
+# The score is the **relative L2 error** $\|u_\text{PINN}-u_\text{exact}\|/\|u_\text{exact}\|$: the
+# size of the error compared with the size of the field. This run gives 7.3e-3, about 0.7%.
 
 # %%
 def residual(net, X, nu):
@@ -200,11 +317,13 @@ viz.save(fig, "08_pinn_burgers.png")
 plt.show()
 
 # %% [markdown]
+# In the figure above, the error map (middle) is near zero everywhere except along the shock.
+#
 # ## A3. Diagnosing a PINN
-# Three diagnostics every practitioner should look at:
+# Three things to look at:
 # 1. **Loss components** separately: a low total can hide one term that never converged.
-# 2. **How the solution forms during training:** PINNs learn smooth, low-frequency parts first
-#    (*spectral bias*) and the sharp front last.
+# 2. **How the solution forms during training:** networks learn broad, smooth shapes first and
+#    sharp details last. This is called **spectral bias** ("low frequencies first").
 # 3. **The residual map:** where the physics is still violated. Here, at the shock.
 
 # %%
@@ -236,10 +355,13 @@ plt.show()
 
 # %% [markdown]
 # ## A4. The inverse twin: field + viscosity from 10 sensors
-# Now the real twin task. We **don't know ν**. We have 10 fixed sensors, each recording 50 noisy
-# readings (σ = 0.02) over time. The PINN must reconstruct $u(x,t)$ everywhere and identify $\nu$.
-# $\nu$ becomes a trainable parameter, learned in log-space (positive, unknown scale) with its own,
-# larger learning rate. The initial guess is $\nu=0.05$, 16× too large.
+# Now the real twin task, an **inverse** problem (infer an unknown cause from measured effects):
+# we **don't know ν**. We have 10 fixed sensors, each recording 50 noisy
+# readings (noise σ = 0.02) over time. The PINN must reconstruct $u(x,t)$ everywhere and identify $\nu$.
+# * $\nu$ is a trainable parameter, learned as $\log\nu$ (as with $k$ in Part 0) with its own,
+#   larger learning rate.
+# * The initial guess is $\nu=0.05$, 16× too large.
+# * A sensor term (weight 10) joins the loss.
 
 # %%
 sens_x = np.linspace(-0.9, 0.9, 10)
@@ -301,15 +423,18 @@ viz.save(fig, "08_pinn_inverse.png")
 plt.show()
 
 # %% [markdown]
-# The **field** is reconstructed very well, but $\hat\nu$ is noticeably off. That's not a training
-# bug; it is **physics**. For small $\nu$, Burgers' equation is in the *inviscid limit*: the energy
-# dissipated at a shock is $\approx \Delta u^3/12$ per unit time, **independent of ν**. Viscosity only
-# sets the shock thickness ($\sim 2\nu/\Delta u \approx 0.003$), far below the 0.2 sensor spacing. Many
-# values of ν explain the data equally well: ν is **practically non-identifiable** from these sensors
-# (compare the flat valleys of Chapter 2).
+# The **field** is reconstructed well (relative L2 2.1e-2), but $\hat\nu = 0.00438$ against a true
+# 0.00318: 38% off. This is not a training bug; it is **physics**.
+# * For small $\nu$ (the *inviscid limit*), the energy lost at a shock is about $\Delta u^3/12$ per
+#   unit time, where $\Delta u$ is the jump across it. That does **not depend on ν**.
+# * $\nu$ only sets the shock's thickness, about $2\nu/\Delta u \approx 0.003$, far below the
+#   0.2 sensor spacing.
+# * So many values of ν explain the data equally well: ν is **practically non-identifiable** from
+#   these sensors (compare the flat valleys of Chapter 2).
 #
 # **Check:** repeat in a smoother regime, $\nu^\star = 0.1/\pi$, where the front is ~0.06 wide and
-# visible to the sensors. Start from a guess 6× too *small* this time.
+# visible to the sensors. Start from a guess 6× too *small* this time. The plot shows $\hat\nu/\nu^\star$
+# during training for both runs; 1 is the truth.
 
 # %%
 t0 = time.time()
@@ -337,7 +462,10 @@ anim = viz.animate_1d(xg, [U_exact[idx], U_inv[idx]], tg[idx], labels=["truth", 
 HTML(anim.to_jshtml())
 
 # %% [markdown]
-# ## A5. Expert practice notes
+# In the smooth regime ν is found to 0.7%. Same network, same sensors: what changed is whether the
+# data contain the viscous scale.
+#
+# ## A5. Practice notes
 # | Issue | Symptom | Remedies |
 # |---|---|---|
 # | Loss imbalance | one term stalls while others drop | fixed weights (as here), adaptive weights (gradient-norm balancing, NTK, self-adaptive) |
@@ -346,11 +474,12 @@ HTML(anim.to_jshtml())
 # | Stiff optimisation | Adam plateaus | Adam → L-BFGS, learning-rate decay, float64 for the last phase |
 # | Unscaled inputs/outputs | slow or no training | normalise inputs to $[-1,1]$ (done in `MLP`), non-dimensionalise the PDE |
 #
-# **PINN vs. Kalman filter as twin engines:** a PINN does smoothing over a whole time window
-# (past and future data at once) and needs no mesh. It handles nonlinear PDEs and parameters
-# naturally, but must be retrained or fine-tuned as new data arrive and has no built-in
-# uncertainty. Filters are sequential, cheap per step, and quantify uncertainty. Hybrids (PINN
-# surrogate + EnKF, or ensembles of PINNs) are an active research area.
+# **PINN vs. Kalman filter as twin engines:**
+# * A PINN fits a whole time window at once (past and later data together) and needs no mesh. It
+#   handles nonlinear PDEs and unknown parameters naturally. But it must be retrained as new data
+#   arrive, and it gives no error bars by itself.
+# * A filter works one step at a time, is cheap per step, and tracks its own uncertainty.
+# * Hybrids (a PINN surrogate inside an EnKF, or ensembles of PINNs) are an active research area.
 
 # %% [markdown]
 # ---
@@ -366,9 +495,11 @@ HTML(anim.to_jshtml())
 #
 # $$c_t + v_x c_x + v_y c_y = \kappa\,(c_{xx}+c_{yy})$$
 #
-# Notice what is *missing* compared to Part A: no initial condition and no boundary conditions.
-# Sensors plus the PDE are enough, which makes PINNs attractive for twins whose initial state is
-# unknown.
+# $c$ is the concentration. The $v$ terms are **advection** (the flow carries the puff at velocity
+# $(v_x, v_y)$); the $\kappa$ term is **diffusion** (the puff spreads, with diffusivity $\kappa$).
+#
+# What is *missing* compared to Part A: no initial condition and no boundary conditions. Sensors
+# plus the PDE are enough, which makes PINNs attractive for twins whose initial state is unknown.
 
 # %%
 set_seed(0)
@@ -376,6 +507,9 @@ rng = np.random.default_rng(0)
 
 # %% [markdown]
 # ## B1. Reality: an advected, diffusing Gaussian puff (exact solution)
+# A Gaussian puff stays Gaussian: its centre moves with the flow and its variance grows by
+# $2\kappa t$. The four maps show the puff at four times (the last is beyond the data, a forecast);
+# dots are the 36 probes. Right: what four probes record as the puff passes.
 
 # %%
 KAPPA, VX, VY = 0.005, 0.4, 0.25
@@ -421,8 +555,8 @@ plt.show()
 # * Unknowns: network weights + $\log\kappa$, $v_x$, $v_y$, initialised to κ = 0.02 and **no flow**.
 # * Collocation points cover $t\in[0, 1.3]$; data only cover $t\le1$. On $(1, 1.3]$ the PDE alone
 #   drives the solution, which is the forecast.
-# * Loss weights: data 20, PDE 1. Too much data weight lets the network fit the probes while ignoring
-#   the PDE, and then κ (which only the PDE term "sees") learns very slowly.
+# * Loss weights: data 20, PDE 1. Too much data weight lets the network fit the probes while
+#   ignoring the PDE; then κ, which only the PDE term "sees", learns very slowly.
 
 # %%
 Xc = tensor(np.c_[rng.uniform(0, 1, 6000), rng.uniform(0, 1, 6000), rng.uniform(0, T_FORECAST, 6000)],
@@ -477,18 +611,25 @@ axes[3].legend(fontsize=8)
 plt.show()
 
 # %% [markdown]
-# The data misfit settles near the **noise level** σ² = 10⁻⁴ (dashed): the twin fits the signal,
-# not the noise. Going lower would mean over-fitting.
+# Velocities come out within 1.5% and 0.6%, κ within 18%. The data misfit (right panel) settles
+# near the **noise level** σ² = 10⁻⁴ (dashed): the twin fits the signal, not the noise. Going lower
+# would mean over-fitting.
 #
-# **Why is κ the least accurate?** The velocities move the puff's *centre*, which 36 probes track
-# easily (first-order effect). κ only changes the puff's *width* (σ² grows from 0.0036 to 0.0136
-# over the record), a second-order effect sampled by probes 0.16 apart and partly confounded with
-# the unknown initial size. Expect ~10-20% on κ and ~1-2% on velocities: the same identifiability
-# lesson as Chapter 2 and Part A.
+# **Why is κ the least accurate?**
+# * The velocities move the puff's *centre*, which 36 probes track easily.
+# * κ only changes the puff's *width*: its variance grows from 0.0036 to 0.0136 over the record.
+#   That is a smaller effect, sampled by probes 0.16 apart, and partly confused with the unknown
+#   initial size.
+# * Expect ~10-20% on κ and ~1-2% on velocities: the same identifiability lesson as Chapter 2 and
+#   Part A.
 #
 # ## B3. Physics vs. interpolation: reconstruction and forecast
 # Baseline: cubic interpolation of the 36 probes at each time (data only, no physics). It cannot
-# forecast at all, so we hold its last frame for $t>1$ (persistence).
+# forecast at all, so for $t>1$ we hold its last frame (**persistence**).
+#
+# The 4×4 figure: rows are reality, the PINN twin, the twin's error, and the interpolation's error;
+# columns are four times, the last a forecast. Compare rows 3 and 4: the interpolation error is
+# large between probes and grows in the forecast column.
 
 # %%
 def pinn_field(t):
@@ -548,8 +689,9 @@ HTML(anim.to_jshtml())
 # %% [markdown]
 # ## B4. Where did the puff come from? Back-tracking the source
 # The twin's field at $t=0$ is an estimate of the **release**, even though no probe was near it.
-# This works because advection-diffusion is (mildly) invertible backwards for short times. It
-# would degrade quickly for longer horizons, since diffusion destroys information.
+# This works because advection-diffusion can be run backwards for short times. It degrades quickly
+# for longer horizons, since diffusion destroys information. Result: (0.304, 0.354) against the true
+# (0.3, 0.35).
 
 # %%
 c0_hat = C_pinn[0]
@@ -569,9 +711,11 @@ print(f"estimated release point ({xg[ix]:.3f}, {xg[iy]:.3f}), true ({X0}, {Y0})"
 # * One loss function performs **state reconstruction, parameter identification and forecasting**.
 # * No initial or boundary conditions were needed: data + PDE regularise each other.
 # * Fit to the noise level, not below it. Use the noise floor to choose loss weights.
-# * **Limits:** training takes minutes (not milliseconds); there are no native error bars (use deep
-#   ensembles or Bayesian PINNs); long forecasts drift once data stop constraining the network; and
-#   strongly multiscale or turbulent fields remain hard.
+# * **Limits:**
+#   * training takes minutes, not milliseconds;
+#   * there are no built-in error bars (use ensembles of networks or Bayesian PINNs);
+#   * long forecasts drift once data stop constraining the network;
+#   * strongly multiscale or turbulent fields remain hard.
 # * In operational twins, PINNs often serve as **offline calibrators or surrogates**, while fast filters
 #   (Chapters 3–4) do the real-time tracking. The capstone (Chapter 6) combines exactly these pieces.
 
@@ -579,12 +723,14 @@ print(f"estimated release point ({xg[ix]:.3f}, {xg[iy]:.3f}), true ({X0}, {Y0})"
 # ---
 # # Summary
 # * A PINN = a network for the field + autograd for derivatives + a loss that mixes physics and data.
-# * Unknown constants become trainable numbers, so reconstruction and calibration happen in one training run.
-# * PINNs need **no grid and no initial condition**, but they are slow to train and sensitive to
-#   loss weights.
-# * **Identifiability still rules.** Near a shock, very different viscosities fit the data almost
-#   equally well, and κ is the hardest parameter in 2D. No optimiser can recover what the data
-#   don't contain.
+# * Unknown constants become trainable numbers, so reconstruction and calibration happen in one
+#   training run: the coffee decay rate came out 1.571 (true 1.5) from 8 readings.
+# * Forward Burgers: relative L2 error 7.3e-3, with the remaining error along the shock.
+# * **Identifiability still rules.** From 10 sensors, ν is 38% off in the shock regime but 0.7% off
+#   in the smooth regime. In 2D the velocities are within 1.5% and 0.6%, κ within 18%. No optimiser
+#   can recover what the data don't contain.
+# * PINNs need **no grid and no initial condition**: the 2D twin back-tracked the release to
+#   (0.304, 0.354), true (0.3, 0.35). But they are slow to train and sensitive to loss weights.
 #
 # ## When to choose a PINN, and when not to
 # | Use a PINN when… | Prefer a classic solver + EnKF when… |

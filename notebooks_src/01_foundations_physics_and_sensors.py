@@ -2,6 +2,15 @@
 # # Chapter 1 · Foundations: the physics model, the sensors, and the twin gap
 # 1D
 #
+# **In plain words.** We want to know the temperature everywhere along a heated metal rod, now and
+# in the near future, while only a few thermometers are attached to it. This chapter builds the two
+# ingredients we have: a computer simulation of how heat spreads, and a model of what noisy
+# thermometers report. It then shows that each one alone falls short. The simulation drifts away
+# from reality, and the thermometers say nothing about the gaps between them.
+#
+# The basics used here (NumPy slicing, finite differences, Gaussian noise, Euler steps) are in
+# Chapter 0.
+#
 # ## What is a digital twin?
 # A **digital twin** is a computer model of one specific physical object. The model is **kept in
 # sync with that object through sensor data**. Being in sync lets it do two things the sensors
@@ -39,8 +48,10 @@ rng = np.random.default_rng(42)
 # # Part A · The physics model
 #
 # ## A1. Where the heat equation comes from (energy bookkeeping)
-# Picture a thin metal rod of length $L$. Cut out one tiny slice between $x$ and $x+\Delta x$ and
-# do the bookkeeping on its heat:
+# Picture a thin metal rod of length $L$, with temperature $u(x,t)$ at position $x$ and time $t$.
+# Cut out one tiny slice between $x$ and $x+\Delta x$ and do the bookkeeping on its heat. Here
+# $\rho$ is the density, $c$ the heat capacity (energy needed to warm 1 kg by 1 degree), $q$ the
+# heat flow (positive to the right) and $s$ the heater power per unit length:
 #
 # $$\underbrace{\frac{d}{dt}\big(\rho c\, u\,\Delta x\big)}_{\text{change of heat stored}}
 #   = \underbrace{q(x)}_{\text{flowing in, left}} - \underbrace{q(x+\Delta x)}_{\text{flowing out, right}}
@@ -48,10 +59,11 @@ rng = np.random.default_rng(42)
 #
 # Two facts close the equation:
 # 1. **Fourier's law**: heat flows from hot to cold, in proportion to the slope:
-#    $q = -k\,\partial u/\partial x$.
+#    $q = -k\,\partial u/\partial x$, where $k$ is the thermal conductivity.
 # 2. Divide by $\Delta x$ and let $\Delta x \to 0$: $q(x) - q(x+\Delta x) \to -\partial q/\partial x\;\Delta x$.
 #
-# Put together, with $\alpha = k/(\rho c)$ and $f = s/(\rho c)$:
+# Put together, with $\alpha = k/(\rho c)$ and $f = s/(\rho c)$, we get a **PDE** (partial
+# differential equation: an equation linking derivatives in both $t$ and $x$):
 #
 # $$\boxed{\;\frac{\partial u}{\partial t} = \alpha\,\frac{\partial^2 u}{\partial x^2} + f(x,t)\;}$$
 #
@@ -61,20 +73,24 @@ rng = np.random.default_rng(42)
 # | $\alpha$ | thermal diffusivity: how fast heat spreads | copper $1.1\times10^{-4}$, steel $1.2\times10^{-5}$ m²/s |
 # | $f(x,t)$ | heater, in °C per second | set by the heater power |
 #
-# **Boundary conditions.** Both ends dip into ice baths, so $u(0,t) = u(L,t) = 0$. Without
-# boundary and initial conditions the PDE has infinitely many solutions.
+# **Boundary and initial conditions.** Both ends dip into ice baths, so $u(0,t) = u(L,t) = 0$
+# (the boundary condition), and we must say what the rod looks like at $t = 0$ (the initial
+# condition). Without both, the PDE has infinitely many solutions.
 #
-# **Units, so you don't get scared:** we work in *dimensionless* units with $L = 1$ and
-# $\alpha \approx 0.01$. Every number in these notebooks is of order one. That keeps the code readable.
+# **Units.** We work in *dimensionless* units with $L = 1$ and $\alpha \approx 0.01$, so every
+# number is of order one and the code stays readable.
 
 # %% [markdown]
 # ## A2. The intuition: curvature drives change
-# $u_{xx}$ is the **curvature** of the profile.
+# Short notation: $u_t = \partial u/\partial t$ (how fast the temperature changes in time) and
+# $u_{xx} = \partial^2 u/\partial x^2$, the **curvature** of the profile (how much it bends).
+# With no heater the PDE says $u_t = \alpha\,u_{xx}$:
 # * At a **hump** (local maximum) $u_{xx} < 0$, so $u_t < 0$: the peak cools.
 # * In a **valley** $u_{xx} > 0$, so $u_t > 0$: the dip warms.
 # * On a **straight line** $u_{xx} = 0$: nothing changes, even if the line is tilted.
 #
-# So heat smooths out bumps:
+# So heat smooths out bumps. The top panel below is a profile with two peaks; the bottom panel is
+# its curvature, which by the PDE is also its rate of change:
 
 # %%
 xx = np.linspace(0, 1, 400)
@@ -111,8 +127,23 @@ plt.show()
 #
 # $$\boxed{\;u_{xx} \approx \frac{u_{i+1} - 2u_i + u_{i-1}}{\Delta x^2}\;}\qquad\text{error} \propto \Delta x^2$$
 #
-# "Error $\propto \Delta x^2$" means **halving the grid spacing cuts the error by four**. Don't
-# take that on trust; measure it on $u = \sin x$, whose exact curvature is $-\sin x$:
+# In words: compare a point with the average of its two neighbours. Two tiny cases you can check by
+# hand, with $\Delta x = 1$:
+# * a hump $[0, 1, 3, 1, 0]$: at the middle, $1 - 2\cdot3 + 1 = -4$, negative, so the peak cools
+# * the parabola $u = x^2$ at $x = 0,1,2,3,4$, i.e. $[0, 1, 4, 9, 16]$: every interior point gives
+#   exactly 2, the true $u_{xx}$ (the error term involves the fourth derivative, which is zero here)
+
+# %%
+ex_hump = np.array([0.0, 1.0, 3.0, 1.0, 0.0])
+ex_par = np.arange(5.0) ** 2
+for ex_name, ex_u in [("hump", ex_hump), ("x^2 ", ex_par)]:
+    ex_d2 = ex_u[2:] - 2 * ex_u[1:-1] + ex_u[:-2]      # dx = 1
+    print(f"{ex_name}: u = {ex_u}   second difference at interior points = {ex_d2}")
+
+# %% [markdown]
+# "Error $\propto \Delta x^2$" means **halving the grid spacing cuts the error by four**. Measure
+# it on $u = \sin x$, whose exact curvature is $-\sin x$. The plot is on log-log axes, where a
+# power law $\text{error} \propto \Delta x^p$ is a straight line of slope $p$:
 
 # %%
 x0 = 1.0
@@ -130,22 +161,23 @@ slope = np.polyfit(np.log(hs), np.log(err_fd), 1)[0]
 print(f"measured slope = {slope:.2f}  (theory: 2)")
 
 # %% [markdown]
-# The slope is 2. This little test is called a **convergence study**. It is the
-# most important habit in scientific computing: *check that your error shrinks at the rate theory
-# promises.*
+# The measured slope is 2.00. This test is a **convergence study**: *check that your error shrinks
+# at the rate theory promises.* It is the most important habit in scientific computing.
 
 # %% [markdown]
 # ## A4. The time step: FTCS, worked by hand
-# Now step forward in time with $u_t \approx (u_i^{k+1} - u_i^k)/\Delta t$, where the superscript
-# $k$ counts time steps. Plug both approximations into the PDE and solve for the future value:
+# Now step forward in time with $u_t \approx (u_i^{k+1} - u_i^k)/\Delta t$ (Euler's method from
+# Chapter 0). The subscript $i$ counts grid points and the superscript $k$ counts time steps. Plug
+# both approximations into the PDE and solve for the future value:
 #
 # $$u_i^{k+1} = u_i^k + r\,\big(u_{i+1}^k - 2u_i^k + u_{i-1}^k\big) + \Delta t\, f_i^k,
 #   \qquad r = \frac{\alpha\,\Delta t}{\Delta x^2}$$
 #
 # This is **FTCS**: Forward in Time, Central in Space. The new value at a point depends only on
-# that point and its two neighbours one step earlier. The single number $r$ controls everything.
+# that point and its two neighbours one step earlier. The single number $r$ (the fraction of the
+# neighbour difference exchanged per step) controls everything.
 #
-# Let's do one step by hand on a 5-point rod, with a hot spot in the middle and $r = 0.25$:
+# One step by hand on a 5-point rod, with a hot spot in the middle and $r = 0.25$:
 
 # %%
 u_demo = np.array([0.0, 0.0, 1.0, 0.0, 0.0])
@@ -159,17 +191,18 @@ print("before:", u_demo, "  sum =", u_demo.sum())
 print("after: ", new, "  sum =", new.sum())
 
 # %% [markdown]
-# Read the output: the hot spot gives $2r = 50\%$ of its heat away, a quarter to each
-# neighbour. Total heat is conserved because nothing has reached the ice-bath ends yet.
+# The hot spot gives $2r = 50\%$ of its heat away, a quarter to each neighbour. Total heat stays
+# 1.0 because nothing has reached the ice-bath ends yet.
 #
-# With $r = 0.75$ the middle value becomes $1 + 0.75\,(0 - 2 + 0) = -0.5$. The hot spot becomes
-# **colder than its cold neighbours**. Physics never does that: heat can't overshoot. This is the
+# With $r = 0.75$ the middle value would become $1 + 0.75\,(0 - 2 + 0) = -0.5$: the hot spot
+# ends **colder than its cold neighbours**. Heat can't overshoot like that in reality. This is the
 # seed of the instability in A7.
 
 # %% [markdown]
 # ## A5. The FTCS solver
-# The loop over $i$ becomes one vectorised NumPy line using slices:
-# `U[k, 2:]` is "right neighbour", `U[k, :-2]` is "left neighbour".
+# The loop over $i$ becomes one vectorised NumPy line using slices (Chapter 0):
+# `U[k, 2:]` is "right neighbour", `U[k, :-2]` is "left neighbour". Row `U[k]` holds the whole rod
+# at step $k$.
 
 # %%
 def ftcs(u0, alpha, dx, dt, n_steps, source=None, x=None):
@@ -261,17 +294,38 @@ axes[0].legend(loc="lower center", ncol=2)
 plt.show()
 
 # %% [markdown]
-# At $r = 0.52$ the result explodes into a saw-tooth. **Why?** Write any profile as a sum of waves
-# $e^{i\theta j}$, with $\theta = k\Delta x$ running from smooth ($\theta \approx 0$) to the
-# zig-zag that flips sign at every point ($\theta = \pi$). One FTCS step multiplies each wave by an
-# **amplification factor**:
+# At $r = 0.25$ and $0.5$ the profile stays smooth. At $r = 0.52$ the result explodes into a
+# saw-tooth. **Why?**
+#
+# Start with the worst pattern, the zig-zag $[\dots, +1, -1, +1, -1, \dots]$. At a $+1$ point both
+# neighbours are $-1$, so one FTCS step gives $1 + r(-1 - 2 - 1) = 1 - 4r$. At a $-1$ point the
+# same algebra gives $-(1 - 4r)$. The whole pattern is just multiplied by $1 - 4r$:
+# * $r = 0.25$: factor 0, the zig-zag vanishes in one step
+# * $r = 0.5$: factor $-1$, it flips sign but keeps its size
+# * $r = 0.52$: factor $-1.08$, it grows by 8% every step
+
+# %%
+ex_zig = np.array([1.0, -1.0] * 4)                  # periodic zig-zag, 8 points
+for ex_r in [0.25, 0.5, 0.52]:
+    ex_z = ex_zig.copy()
+    for _ in range(50):
+        ex_z = ex_z + ex_r * (np.roll(ex_z, -1) - 2 * ex_z + np.roll(ex_z, 1))
+    print(f"r = {ex_r}: factor per step = {1 - 4*ex_r:+.2f};  size after 50 steps = {np.abs(ex_z).max():.3g}")
+
+# %% [markdown]
+# A tiny 8% growth per step becomes a factor of about 50 after 50 steps. That is the saw-tooth above.
+#
+# The general version: write any profile as a sum of waves $e^{i\theta j}$, with
+# $\theta = k\Delta x$ ($k$ here is the wavenumber) running from smooth ($\theta \approx 0$) to the
+# zig-zag ($\theta = \pi$). One FTCS step multiplies each wave by an **amplification factor**
 #
 # $$G(\theta) = 1 - 4r\sin^2(\theta/2).$$
 #
 # If $|G| > 1$ for any wave, that wave grows every step and eventually swamps everything. The
 # worst case is the zig-zag, $\theta = \pi$: $G = 1 - 4r$, and $|1 - 4r| \le 1$ requires
 # $r \le 1/2$. The exact physics multiplies each wave by $e^{-\alpha k^2 \Delta t} \in (0,1)$,
-# so it always damps.
+# so it always damps. In the plot below, a scheme is stable when its whole curve stays inside the
+# green band.
 
 # %%
 theta = np.linspace(0, np.pi, 200)
@@ -302,10 +356,24 @@ plt.show()
 # \underbrace{\big(I - \tfrac{\alpha\Delta t}{2}D\big)}_{A}\mathbf u^{k+1}
 #  = \underbrace{\big(I + \tfrac{\alpha\Delta t}{2}D\big)}_{B}\mathbf u^k + \Delta t\,\mathbf f^k$$
 #
-# Here $D$ is the matrix form of the "$u_{i+1} - 2u_i + u_{i-1}$" stencil. Each step now needs a
-# linear solve, but $A$ is tridiagonal, so the solve is cheap. Its amplification factor (the dashed
-# line above) satisfies $|G| \le 1$ for **any** $r$: it is *unconditionally stable*, and
-# second-order accurate in time as well.
+# Here bold $\mathbf u^k$ is the whole rod at step $k$ as a vector, $I$ is the identity matrix and
+# $D$ is the matrix form of the stencil $(u_{i+1} - 2u_i + u_{i-1})/\Delta x^2$. Each row of $D$
+# holds $1, -2, 1$ around the diagonal, so $D\mathbf u$ does the neighbour arithmetic for every
+# point at once. On a 5-point rod with $\Delta x = 1$ and the hump from A3:
+
+# %%
+ex_D = np.diag(np.full(5, -2.0)) + np.diag(np.ones(4), 1) + np.diag(np.ones(4), -1)
+print("D =\n", ex_D)
+print("D @ [0, 1, 3, 1, 0] =", ex_D @ np.array([0.0, 1.0, 3.0, 1.0, 0.0]))
+
+# %% [markdown]
+# The interior entries $1, -4, 1$ are the second differences we computed by hand. (The first and
+# last rows don't matter: the ends are held at 0.)
+#
+# Each Crank-Nicolson step needs a linear solve with $A$, but $A$ is **tridiagonal** (non-zero
+# only on the diagonal and its two neighbours, like $D$), so the solve is cheap. Its amplification
+# factor (the dashed line above) satisfies $|G| \le 1$ for **any** $r$: it is *unconditionally
+# stable*, and second-order accurate in time as well.
 #
 # The toolkit class `dtwin.solvers.Heat1D` implements this. Run it with a time step
 # **50 times** larger than FTCS allows:
@@ -374,7 +442,8 @@ HTML(anim.to_jshtml())
 
 # %% [markdown]
 # ## A10. The energy budget: a physics check that becomes an alarm
-# Integrate the PDE over the rod. Total heat $E(t) = \int_0^L u\,dx$ obeys
+# Integrate the PDE over the rod. Total heat $E(t) = \int_0^L u\,dx$ (the area under the profile)
+# obeys the budget below, where $u_x = \partial u/\partial x$ is the slope at an end:
 #
 # $$\frac{dE}{dt} = \underbrace{\int_0^L f\,dx}_{\text{heater input}} + \underbrace{\alpha\,\big[u_x(L) - u_x(0)\big]}_{\text{flow through the ends}}.$$
 #
@@ -482,9 +551,11 @@ plt.show()
 
 # %% [markdown]
 # ## B3. Noise: what $\sigma$ means in practice
-# A reading equals the truth plus a random error. With Gaussian noise about 68% of readings land
-# within $\pm\sigma$ of the truth and about 95% within $\pm 2\sigma$. A useful number is the
-# **signal-to-noise ratio** (SNR): the size of the changes you care about divided by $\sigma$.
+# A reading equals the truth plus a random error (Gaussian noise, Chapter 0). About 68% of
+# readings land within $\pm\sigma$ of the truth and about 95% within $\pm 2\sigma$. A useful number
+# is the **signal-to-noise ratio** (SNR): the size of the changes you care about divided by
+# $\sigma$. Left: 100 readings against the truth. Right: the histogram of reading minus truth,
+# with the bell curve the noise model predicts.
 
 # %%
 i = 1
@@ -533,7 +604,8 @@ plt.show()
 # exists.
 #
 # More sensors make interpolation better. Does the error keep falling forever, and what does
-# noise do?
+# noise do? Below, **RMSE** (root-mean-square error, the typical size of the error) is averaged
+# over the whole rod and all times:
 
 # %%
 ms = np.arange(2, 31)
@@ -563,7 +635,8 @@ plt.show()
 # ## C1. A twin that never looks at its sensors
 # Now the opposite extreme. Our model has the right equation, but its settings come from a
 # datasheet: $\alpha = 0.008$ instead of $0.012$, and it assumes the heater runs at a constant
-# 0.6. It **never looks at the data**. This is called running **open loop**.
+# 0.6. It **never looks at the data**. This is called running **open loop**. The three panels
+# below show reality, the twin, and their difference (orange = twin too hot, blue = too cold).
 
 # %%
 twin = Heat1D(nx=121, alpha=0.008, dt=0.02)
@@ -645,11 +718,15 @@ plt.show()
 # | **Digital twin** = physics **+** data | the best of both | *Chapters 2 to 13* |
 #
 # **Key ideas**
-# 1. The heat equation is energy bookkeeping, and curvature drives change.
-# 2. Finite differences turn derivatives into neighbour arithmetic; verify the error rate.
-# 3. Explicit schemes have a speed limit ($r \le 1/2$); implicit schemes trade it for a linear solve.
+# 1. The heat equation is energy bookkeeping, and curvature drives change: peaks cool, valleys warm.
+# 2. Finite differences turn derivatives into neighbour arithmetic. Verify the error rate: the
+#    solver's measured order is 2.01, as theory predicts.
+# 3. Explicit FTCS has a speed limit, $r \le 1/2$, because the zig-zag is multiplied by $1 - 4r$
+#    each step. Crank-Nicolson trades it for a cheap tridiagonal solve: 40 steps instead of 2000,
+#    error about $10^{-5}$.
 # 4. Sensors are a matrix $H$ plus noise $R$. That language is used everywhere from here on.
-# 5. Neither data alone nor physics alone is enough.
+# 5. Neither data alone (stuck at the noise floor, no forecast) nor physics alone (drifts with
+#    wrong $\alpha$ and heater) is enough, and two wrong ingredients can hide each other.
 #
 # **Next: Chapter 2** closes the gap in 1D: first **calibration** (find $\alpha$ from data), then
 # the **Kalman filter** (correct the state and track the heater power live).

@@ -2,7 +2,13 @@
 # # Chapter 6 · Capstone: an end-to-end digital twin of a contaminated tank
 # 2D
 #
-# This notebook runs a complete twin life cycle on the stirred tank of Chapter 3:
+# **In plain words.** A tank of water is watched by 25 probes, and a drinking-water intake sits on
+# one wall. One day a crack starts leaking somewhere, and nobody knows where or when. The twin
+# must notice that something is wrong, work out where the leak is and how strong, predict what
+# each possible response would do to the intake, and recommend one. This is the full job a twin is
+# built for, using pieces from all the earlier chapters.
+#
+# The notebook runs this complete life cycle on the stirred tank of Chapter 3:
 #
 # | Phase | Question | Tool (chapter) |
 # |---|---|---|
@@ -14,9 +20,8 @@
 # | **5. Decide & verify** | which action, and did it work? | risk metrics, then closed-loop tracking |
 #
 # **Story.** A treatment tank is stirred by a pump. A known inlet feeds contaminant at the lower
-# left and a treatment process removes it at rate λ. A drinking-water **intake** sits on the top
-# wall. At some unknown time, a crack opens somewhere in the tank and starts leaking. The twin
-# watches 25 probes.
+# left, and a treatment process removes it at rate λ (the fraction removed per unit time). The
+# **intake** sits on the top wall. At an unknown time a crack opens and starts leaking.
 
 # %%
 import sys; sys.path.insert(0, "..")
@@ -37,6 +42,10 @@ rng = np.random.default_rng(2024)
 # Reality and twin share the physics but **not exactly the parameters**: the twin uses the values
 # calibrated in Chapter 3 (κ and pump strength a few percent off), which is realistic model error.
 # Neither the leak's location, strength nor onset time is known to the twin.
+#
+# The safety limit at the intake is set to twice its steady level before the leak. The map shows
+# that steady state, the stirring flow (grey lines), the 25 probes, the inlet, the intake (green)
+# and, faded, where the leak will appear.
 
 # %%
 N_GRID, T_OBS, SIGMA = 48, 1.0, 0.005
@@ -84,15 +93,43 @@ plt.show()
 
 # %% [markdown]
 # ## 1-2. Monitor and detect
-# The twin runs a 30-member localized EnKF. Before each analysis it computes the **normalised
-# innovation squared** $\mathrm{NIS}_k = d_k^\top S_k^{-1} d_k$ of the forecast. While the twin's
-# model is adequate, NIS fluctuates around its usual level. An unmodelled source makes the forecasts
-# systematically wrong near it, and NIS jumps.
+# The twin runs a 30-member localized EnKF (Chapter 3): 30 copies of the tank model, nudged
+# towards the probe readings once per time unit (one **cycle**). Before each update it checks its
+# own forecast:
+# * the **innovation** $d_k$ is the 25 readings minus what the twin predicted for them, at cycle $k$;
+# * $S_k$ is how big the twin *expects* those differences to be: the spread of the 30 copies at the
+#   probes plus the sensor noise $\sigma^2$;
+# * the **normalised innovation squared** $\mathrm{NIS}_k = d_k^\top S_k^{-1} d_k$ adds up the
+#   squared surprises, each measured in units of its expected size.
+#
+# **A tiny example.** Take 5 probes with noise σ = 0.005 and, to keep it simple, $S = \sigma^2 I$, so
+# $\mathrm{NIS} = \sum_i (d_i/\sigma)^2$. If the model is right, each term is about 1 and NIS is
+# about the number of probes (it follows a χ² distribution with 5 degrees of freedom). A leak next
+# to probe 3 adds 0.03 to its reading:
+
+# %%
+ex_sigma = 0.005
+ex_d_ok = np.array([0.004, -0.006, 0.003, 0.007, -0.002])       # normal surprises, about 1 sigma
+ex_d_leak = ex_d_ok + np.array([0, 0, 0.03, 0, 0])              # an unmodelled source near probe 3
+for ex_name, ex_d in [("no fault", ex_d_ok), ("leak", ex_d_leak)]:
+    ex_terms = (ex_d / ex_sigma) ** 2
+    print(f"{ex_name:9s} (d/sigma)^2 = {np.round(ex_terms, 2)}   NIS = {ex_terms.sum():.1f}")
+print(f"chi2(5): median {chi2.ppf(0.5, 5):.1f}, 99.5th percentile {chi2.ppf(0.995, 5):.1f};"
+      f"  chi2(25) median {chi2.ppf(0.5, 25):.1f}")
+
+# %% [markdown]
+# Without a fault NIS is 4.6, close to the χ²(5) median of 4.4. One probe that is 6.6σ off makes it
+# 47.8, far above the 99.5th percentile (16.7). With 25 probes the median is 24.3 (dotted line in
+# the figure below).
 #
 # **Alarm rule:** the threshold is the 99.5th percentile of NIS during a commissioning period
 # ($t\in[5, 20]$, known to be leak-free; this absorbs the twin's small calibration error), and an
 # alarm requires **2 consecutive** exceedances. After an alarm the twin keeps collecting data for
 # 4 more cycles to confirm and then diagnoses.
+#
+# Here the threshold is 39.3, above the χ²(25) median of 24.3 because the twin is slightly
+# mis-calibrated. The leak starts at t = 25, the alarm comes at t = 27, and diagnosis runs at t = 31.
+# Top panel: NIS over time (log scale). Bottom: the intake concentration in reality and in the twin.
 
 # %%
 N_ENS, CONFIRM = 30, 4
@@ -172,19 +209,85 @@ plt.show()
 # 3. turn the misfits into probabilities (Bayes, Chapter 2) and read off the most likely candidate
 #    and its uncertainty.
 #
+# **Example 1: a Green's function on a 21-cell rod.** A small 1D diffusion model with a little decay,
+# a steady release at one cell, and 3 probes at cells 4, 10 and 16. We release 1 unit and then 2
+# units at each of three candidate cells and record what the probes see.
+
+# %%
+def ex_response(ex_cell, ex_q=1.0, ex_steps=40, ex_n=21, ex_r=0.4):
+    """1D toy: diffusion (r = D dt/dx^2 = 0.4, stable), 3% decay per step, release q at one cell."""
+    ex_c = np.zeros(ex_n)
+    for _ in range(ex_steps):
+        ex_c[1:-1] = ex_c[1:-1] + ex_r * (ex_c[2:] - 2 * ex_c[1:-1] + ex_c[:-2])
+        ex_c = 0.97 * ex_c
+        ex_c[ex_cell] += 0.1 * ex_q
+    return ex_c
+
+ex_probes, ex_cands = [4, 10, 16], [8, 11, 14]
+ex_G = np.array([ex_response(ex_c0)[ex_probes] for ex_c0 in ex_cands])   # (3 candidates, 3 probes)
+for ex_c0, ex_g in zip(ex_cands, ex_G):
+    ex_g2 = ex_response(ex_c0, ex_q=2.0)[ex_probes]
+    print(f"unit release at cell {ex_c0:2d}: probes read {np.round(ex_g, 3)};  "
+          f"2 units: {np.round(ex_g2, 3)}  (ratio {np.round(ex_g2 / ex_g, 2)})")
+
+fig, ax = plt.subplots(figsize=(7, 2.8))
+for ex_i, ex_c0 in enumerate(ex_cands):
+    ax.plot(ex_response(ex_c0), color=viz.SERIES[ex_i], label=f"unit release at cell {ex_c0}")
+ax.plot(ex_probes, np.zeros(3), "^", color=viz.INK, ms=9, label="probes")
+ax.set(xlabel="cell", ylabel="c", title="Each spot leaves its own fingerprint on the probes")
+ax.legend(fontsize=8)
+plt.show()
+
+# %% [markdown]
+# Doubling the release doubles every probe reading (ratio 2): that is linearity. Each candidate
+# spot gives a different pattern across the three probes. That pattern is what lets us tell the
+# spots apart.
+#
+# **Example 2: Bayes' rule with 3 candidates.** Now the probes report an excess $r$ over the
+# no-leak model. It was made from a leak of 0.6 at cell 11 plus a small fixed error. For each
+# candidate $j$:
+# * the best strength is the 1D least-squares fit $\hat q_j = g_j\cdot r / g_j\cdot g_j$;
+# * the misfit is $\mathrm{SSE}_j = \sum (r - \hat q_j g_j)^2$ (sum of squared errors);
+# * with Gaussian noise of size σ = 0.03 the likelihood is $\exp(-\mathrm{SSE}_j/2\sigma^2)$;
+# * with equal prior odds, the **posterior** probability is the likelihood divided by the sum over
+#   the three candidates.
+
+# %%
+ex_r_obs = 0.6 * ex_G[1] + np.array([0.02, -0.03, 0.01])       # leak 0.6 at cell 11, plus error
+ex_sig = 0.03
+ex_qhat = ex_G @ ex_r_obs / (ex_G**2).sum(1)
+ex_sse = ((ex_r_obs[None] - ex_qhat[:, None] * ex_G) ** 2).sum(1)
+ex_like = np.exp(-ex_sse / (2 * ex_sig**2))
+ex_post = ex_like / ex_like.sum()
+print("candidate cell   q_hat    SSE       likelihood   posterior")
+for ex_c0, ex_q, ex_s, ex_l, ex_p in zip(ex_cands, ex_qhat, ex_sse, ex_like, ex_post):
+    print(f"     {ex_c0:2d}        {ex_q:.3f}   {ex_s:.5f}   {ex_l:.3f}        {ex_p:.0%}")
+
+# %% [markdown]
+# Cell 11 fits best (70%), cell 8 is still plausible (30%), cell 14 is ruled out. Its strength
+# estimate, 0.52, is off from 0.6 because of the added error. The tank does exactly this, for
+# 225 candidate spots and 14 possible start times.
+#
 # **The maths.**
 # The transport model is **linear** in $c$. So over a window of $W$ cycles the sensor readings are
 # $$y_k \approx \underbrace{h_k^{\text{base}}}_{\text{twin without leak}} + q\; g_k(x_0, y_0, \tau)$$
 # where $g$ is the sensor response to a **unit leak** at $(x_0,y_0)$ switched on at time $\tau$. We
 # compute $g$ for a 15×15 grid of candidate locations in one batched simulation, and get each
-# onset time by shifting in time (the system is time-invariant). For every candidate the best $q\ge0$
-# is a 1D least-squares fit, and the profile likelihood $\propto \mathrm{SSE}^{-n/2}$ gives a
-# posterior over location and onset.
+# onset time by shifting in time (the system's rules don't change with time). For every candidate
+# the best $q\ge0$ is a 1D least-squares fit, as in Example 2. The noise level is not known here, so
+# instead of $\exp(-\mathrm{SSE}/2\sigma^2)$ we use the **profile likelihood** $\propto
+# \mathrm{SSE}^{-n/2}$ (the Gaussian likelihood with σ set to its best-fitting value). This gives
+# a posterior over location and onset. The most probable candidate is the **MAP** estimate
+# (maximum a posteriori).
 #
-# **Tempering (expert detail):** the residuals are dominated by *model error*, which is strongly
-# correlated in time, not by independent sensor noise. Treating all $W\times m$ residuals as
+# **Tempering:** the residuals are dominated by *model error*, which is strongly correlated in
+# time, not by independent sensor noise. Treating all $W\times m$ residuals ($m = 25$ probes) as
 # independent would give an absurdly confident, one-pixel posterior. We count each probe's time
-# series as one effective observation ($n_\text{eff}=m$), which is a common, honest correction.
+# series as one effective observation ($n_\text{eff}=m$), a common, honest correction.
+#
+# The diagnosis finds the leak at (0.73, 0.67) (true (0.72, 0.66)), strength 0.618 ± 0.017 (true
+# 0.6) and onset t = 25 (true 25). In the figure: left, each probe's excess over the leak-free
+# forecast; middle, the location posterior on a log scale; right, the onset posterior.
 
 # %%
 W = 14
@@ -283,6 +386,10 @@ plt.show()
 #
 # Each scenario is forecast 40 time units ahead by the 30-member twin, **and** also simulated in
 # reality (which a real operator could never do), so we can check the twin's forecasts.
+#
+# In each panel the shaded band holds the middle 90% of the 30 members (5th to 95th percentile),
+# and the dashed line is what reality did. **P(exceed)** at a time is the fraction of members above
+# the red safety limit.
 
 # %%
 H = 40
@@ -330,7 +437,8 @@ plt.show()
 # %% [markdown]
 # ## 5. Decide: a risk table
 # A simple decision rule: pick the **cheapest action whose probability of exceeding the limit
-# stays below 10%** at all times. Costs are illustrative units.
+# stays below 10%** at all times. Costs are illustrative units. "Expected time above limit" adds up
+# P(exceed) over the forecast; "actual" counts the time reality spent above it.
 
 # %%
 costs = {"A. do nothing": 0, "B. isolate leak": 3, "C. boost treatment": 5, "D. isolate + boost": 8}
@@ -350,6 +458,8 @@ display(Markdown("| action | cost | max P(exceed) | expected time above limit | 
 # ## 5b. Verify: closed loop after the decision
 # Reality executes the recommended action. The twin keeps assimilating, now with the leak in its
 # model (and switched off after the repair delay if the action isolates it). Does it stay in sync?
+# Two checks: NIS should fall back below the threshold, and the field **RMSE** (root-mean-square
+# error against the truth, available only in simulation) should stay small.
 
 # %%
 isolate, lam = scenarios[choice]
@@ -378,7 +488,11 @@ print(f"post-decision mean NIS {np.mean(post_log['nis']):.1f} (threshold {thresh
 
 # %% [markdown]
 # ## 6. The operator dashboard
-# Everything the twin knows at a glance: live field, uncertainty, diagnosis, health and risk.
+# Everything the twin knows at a glance.
+# * Top row, at diagnosis time: reality, the twin's estimate, its uncertainty (ensemble standard
+#   deviation), and the leak-location posterior.
+# * Middle: twin health (NIS) and accuracy (RMSE, solid) against the twin's own spread (dotted).
+# * Bottom: the intake concentration through the whole story, with the forecasts made at decision time.
 
 # %%
 fig = plt.figure(figsize=(16, 13), layout="constrained")
@@ -428,11 +542,12 @@ plt.show()
 
 # %% [markdown]
 # **An honest caveat, visible in the middle-right panel:** after the decision the field error
-# (≈0.007) stays above the twin's spread (≈0.003). The twin's leak model is approximate (location
-# snapped to the 15×15 candidate grid, strength fixed per member), so a small bias remains that the
-# ensemble does not know about. NIS is back under the threshold, so the twin is *usable*, but the
-# next upgrade would keep estimating the leak's location and strength inside the EnKF (state
-# augmentation, as in 06).
+# (≈0.007) stays above the twin's spread (≈0.003).
+# * The twin's leak model is approximate: location snapped to the 15×15 candidate grid, strength
+#   fixed per member. So a small bias remains that the ensemble does not know about.
+# * NIS is back under the threshold (mean 31.6 against 39.3), so the twin is *usable*.
+# * The next upgrade would keep estimating the leak's location and strength inside the EnKF
+#   (state augmentation, Chapter 2).
 
 # %%
 sel = np.arange(0, len(T_all), 2)
@@ -443,10 +558,19 @@ anim = viz.animate_2d([TR[sel], MN[sel], SD[sel]], T_all[sel], ["Reality", "Twin
 HTML(anim.to_jshtml())
 
 # %% [markdown]
-# ## What you built (and where to go next)
+# ## Summary
 # A digital twin that **monitors** a 2D field in real time, **detects** an unmodelled event before
 # it reaches a critical asset, **diagnoses** its location, magnitude and onset with uncertainty,
 # **forecasts** the consequences of alternative actions, **recommends** one, and **verifies** it.
+# * **Detect:** NIS measures forecast surprise in units of its expected size. Threshold 39.3; the
+#   leak starts at t = 25 and the alarm comes at t = 27, before the intake is affected.
+# * **Diagnose:** a linear model means a leak's effect is its strength times a Green's function, so
+#   Bayes over 225 spots × 14 onsets finds (0.73, 0.67), q = 0.618 ± 0.017, onset 25 (truth
+#   (0.72, 0.66), 0.6, 25).
+# * **Decide:** max P(exceed) is 97% doing nothing, 43% isolating the leak, 0% with boosted
+#   treatment, so the rule picks C, boost treatment.
+# * **Verify:** mean NIS falls back to 31.6; field RMSE is 0.0022 before the leak and 0.0057 after the
+#   decision, a small bias left by the approximate leak model.
 #
 # **Towards production:**
 # * replace the full solver inside the EnKF with the ROM of Chapter 4 for 100-1000× speed;

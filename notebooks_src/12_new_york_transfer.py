@@ -2,20 +2,33 @@
 # # Chapter 12 · Project: the same twin in New York (winter 2023–24)
 # 2D · first run about 90 min, then cached · *Rain twin, part 6*
 #
+# **In plain words.** A method tuned in one city may fail in another. This chapter takes the rain
+# twin and its fast student from Gothenburg in summer and runs them in New York in winter,
+# changing nothing. Which map is best depends on the city: here the stations and the radar beat
+# the links, and the twin only ties a simple interpolation. The student trained on the twin no
+# longer works, because in New York the twin's skill came from the radar, which the student
+# cannot see.
+#
 # Chapters 10 and 11 were built on Gothenburg in summer: 358 links, convective storms, a weak
-# radar. Here the same code, with the same settings, goes to New York City in winter:
+# radar. Here the same code goes to New York City in winter:
 #
 # | letter | sensor | what it sees | count |
 # |---|---|---|---|
-# | **L** | commercial microwave links (OpenMesh), FieldSense RNN retrieval | path-averaged rain | 26 |
-# | **P** | personal weather stations, after quality control | rain in a bucket | 27 cells |
-# | **R** | MRMS radar | rain rate on 2 km cells | 1600 cells |
-# | | 4 airport gauges (ASOS: EWR, JFK, LGA, Central Park) | **never assimilated**: they only score | 4 |
+# | **L** | commercial microwave links (CMLs, Chapter 7) of the OpenMesh network; rain from signal loss by FieldSense's RNN | path-averaged rain | 26 |
+# | **P** | personal weather stations (PWS) on homes, after quality control | rain in a bucket | 27 cells |
+# | **R** | MRMS radar (Multi-Radar Multi-Sensor, the US national radar mosaic) | rain rate on 2 km cells | 1600 cells |
+# | | 4 airport gauges (ASOS, the airport weather stations: Newark EWR, JFK, LaGuardia LGA, Central Park NYC) | **never assimilated** (never fed to any map): they only score | 4 |
 #
-# Nothing is tuned for the new city. The cube is FieldSense's, read by `raintwin.cube.Cube`; its
-# 240 km grid is cropped to the 80 km box around the sensors (`cube.WINDOWS`), which is about
-# the size of Gothenburg's grid. The 10 storms are FieldSense's study storms for New York, all
-# in the test weeks, from 21 November 2023 to 4 April 2024. Mostly wide winter rain.
+# **Transfer without tuning** means: every setting chosen on Gothenburg stays as it was. The noise
+# scale (6 km), the reach of an update (15 km localisation radius), the twin's 2-hour memory, the
+# sensor error models, the log offset of 1 mm/h. It is the honest test. If settings were adjusted
+# until New York scored well, the scores would describe the tuning, not how the twin does in a
+# city it has never seen.
+#
+# The cube is FieldSense's, read by `raintwin.cube.Cube`. Its 240 km grid is cropped to the 80 km
+# box around the sensors (`cube.WINDOWS`), about the size of Gothenburg's grid. The 10 storms are
+# FieldSense's study storms for New York, all in the test weeks (21 November 2023 to 4 April
+# 2024), mostly wide winter rain.
 #
 # **Questions**
 # 1. Does the ranking of maps from Gothenburg hold in New York?
@@ -75,16 +88,60 @@ viz.save(fig, "12_network.png")
 plt.show()
 
 # %% [markdown]
+# The table gives each gauge's distance to the nearest link and station; the map shows the
+# radar's total rain with links (black), stations (orange) and gauges (blue).
+#
 # The opposite of Gothenburg. There, every gauge was a few km from a link. Here the 26 links sit
-# in a 10 by 20 km strip of Manhattan, Brooklyn and Queens; Central Park and LaGuardia are 4 and
+# in a 10 by 20 km strip of Manhattan, Brooklyn and Queens. Central Park and LaGuardia are 4 and
 # 7 km from the nearest link, Newark and JFK 14 km. Central Park has a station 200 m away. So the
 # score here asks a different question: how well does each map reach *away* from its sensors?
 #
+# **Why distance can flip a ranking.** Two ways to fill the gap between a sensor and a gauge:
+# * **copy the nearest sensor**, which is what IDW does far from all sensors;
+# * **fade back to a dry background** over a few km, which is what the twin does: its corrections
+#   spread over its 6 km noise scale, and beyond that it has only its background of 0.1 mm/h.
+#
+# One sensor at distance 0, gauges 1, 4 and 14 km away, in two kinds of rain:
+
+# %%
+ex_d = np.linspace(0, 20, 201)                                   # distance from the one sensor [km]
+ex_truths = {"wide winter rain": np.full_like(ex_d, 3.0),
+             "summer shower over the sensor": 10 * np.exp(-(ex_d / 3) ** 2)}
+ex_bg = 0.1                                                      # the twin's dry background [mm/h]
+ex_fig, ex_axes = plt.subplots(1, 2, figsize=(11, 3.4), sharey=True, constrained_layout=True)
+for ex_ax, (ex_name, ex_tr) in zip(ex_axes, ex_truths.items()):
+    ex_read = ex_tr[0]                                           # the sensor reads the truth at d = 0
+    ex_copy = np.full_like(ex_d, ex_read)                        # IDW with one sensor: copy it everywhere
+    ex_local = ex_bg + (ex_read - ex_bg) * np.exp(-(ex_d / 6) ** 2)   # twin-like: fades over ~6 km
+    ex_ax.plot(ex_d, ex_tr, color=viz.INK, lw=2.2, label="truth")
+    ex_ax.plot(ex_d, ex_copy, color=viz.ORANGE, lw=1.6, label="copy the nearest sensor (IDW)")
+    ex_ax.plot(ex_d, ex_local, color=viz.TWIN, lw=1.6, label="fade to background (twin)")
+    ex_ax.set(title=ex_name, xlabel="distance from the sensor [km]")
+    print(ex_name)
+    for ex_km in (1, 4, 14):
+        ex_i = int(ex_km * 10)
+        print(f"  gauge {ex_km:2d} km away: truth {ex_tr[ex_i]:5.2f}   IDW {ex_copy[ex_i]:5.2f}   "
+              f"twin {ex_local[ex_i]:5.2f} mm/h")
+ex_axes[0].set_ylabel("rain [mm/h]")
+ex_axes[0].legend(fontsize=8)
+plt.show()
+
+# %% [markdown]
+# At 1 km both are fine. At 14 km they swap places: in wide rain, copying is exactly right and
+# fading says "dry" (0.11 against 3 mm/h); under a shower, fading is right and copying puts
+# 10 mm/h where it is dry. Gothenburg's gauges sat near links in summer showers; New York's sit
+# far from links in wide winter rain. The same two methods can rank in opposite orders.
+#
 # ## 2. Scoring rule and the static maps
 # Same rule as Chapter 10: each map is read at the gauge's cell, summed to hourly rain and
-# compared with the gauge; NRMSE is the RMSE divided by the mean gauge rain. The ASOS records
-# have gaps (Central Park is missing in three storms, Newark in parts of most), and an hour only
-# counts when all 12 of its 5-min values are there.
+# compared with the gauge. **NRMSE** is the root-mean-square error divided by the mean gauge rain
+# (Chapter 7; lower is better). The ASOS records have gaps (Central Park is missing in three
+# storms, Newark in parts of most), and an hour only counts when all 12 of its 5-min values are
+# there.
+#
+# The static maps (made afresh at each step, no memory) are FieldSense's: **R** radar; **C**, **P**,
+# **CP** the IDW of links, stations, or both; **RC**, **RP**, **RCP** the radar corrected by its
+# misses at links, stations, or both.
 
 # %%
 SPIN = 12
@@ -124,12 +181,21 @@ table = {f"static {p}": score(E) for p, E in at_gauges.items()}
 print(pd.DataFrame(table).T.round(2).to_string())
 
 # %% [markdown]
-# Gothenburg's order turns over. There the radar was the worst map (1.47) and the links the best
-# single sensor (1.07). Here the radar alone is good (0.83) and the links are the weakest (0.97,
-# and 22 % low). The stations are the best single sensor (0.55), and the radar adjusted by
-# stations and links (RCP, 0.43) is the best map in both cities.
+# Gothenburg's order turns over:
+#
+# | | Gothenburg (Chapter 10) | New York |
+# |---|---|---|
+# | radar alone (R) | 1.47, the worst | 0.83 |
+# | links (C) | 1.07, best single sensor | 0.97, the weakest, 22 % low |
+# | stations (P) | 1.13 | 0.55, best single sensor |
+# | RCP | 0.99, best | 0.43, best |
 #
 # ## 3. The twin, same settings as Gothenburg
+# The twin is the ensemble Kalman filter (EnKF, Chapter 3) of Chapter 10: 40 copies of the rain
+# field that move with the storm and are pulled towards each reading. Its **mean** is their
+# average; its **now map** adds a 3 km IDW of what the mean misses at the links and stations.
+# Mixes are named by their letters (LPR: all three sensors). The chart shows the main maps,
+# static ones in orange and twins in blue, best at the top.
 
 # %%
 CONFIGS = ["L", "P", "R", "LP", "LR", "LPR"]
@@ -186,9 +252,10 @@ plt.show()
 # * With all sensors, the twin's now map (0.58) ties the IDW of links and stations (CP, 0.58) and
 #   is clearly behind RCP (0.43).
 # * The links-only twin fails: 1.43, 67 % low, correlation 0.26. IDW of the same links scores
-#   0.97. This is the one result that is much worse than in Gothenburg (1.15 there).
+#   0.97. This is the one result much worse than in Gothenburg (1.15 there).
 #
-# Why the links-only twin fails is clearest gauge by gauge:
+# Why the links-only twin fails is clearest gauge by gauge (column headers give the distance to
+# the nearest link):
 
 # %%
 rows = {k: per_gauge(at_gauges[k.split()[1]]) for k in ["static R", "static C", "static P", "static CP", "static RCP"]}
@@ -201,21 +268,24 @@ print("hourly NRMSE per gauge (distance to the nearest link):")
 print(PG.round(2).to_string())
 
 # %% [markdown]
-# Every gauge is 4 km or more from a link, outside the reach of a link's update. Beyond that the
-# twin has only what the wind carries in, and between storms its field decays to the 0.1 mm/h
-# background. IDW does the opposite: it copies the nearest link's value to any distance. In
-# summer showers that is wrong; in wide winter rain it is close to right. Making the twin reach
-# further does not save it. I tried a 30 km localisation radius instead of 15, 12 km noise
-# instead of 6, and a 6 h memory instead of 2 h: the links-only twin stayed between 1.35 and 1.40
-# (and over 5 with the long memory, which keeps rain long after it has stopped).
+# This is the toy of section 1 for real. Every gauge is 4 km or more from a link, outside the
+# reach of a link's update. Beyond that the twin has only what the wind carries in, and between
+# storms its field decays to the 0.1 mm/h background. IDW copies the nearest link's value to any
+# distance, which in wide winter rain is close to right.
 #
-# The now map's correction from the stations works where there is a station: at LaGuardia and
-# Central Park the twin's LPR error drops from 0.72 and 0.94 to 0.39 and 0.46. At Newark and JFK
+# Making the twin reach further does not save it. A 30 km localisation radius (the distance over
+# which one reading may change the field) instead of 15, 12 km noise instead of 6, and a 6 h
+# memory instead of 2 h all left the links-only twin between 1.35 and 1.40 (over 5 with the long
+# memory, which keeps rain long after it has stopped).
+#
+# The now map's correction from the stations works where there is a station. At LaGuardia and
+# Central Park the LPR twin's error drops from 0.72 and 0.94 to 0.39 and 0.46. At Newark and JFK
 # it changes nothing, and RCP is better there (0.59 and 0.45 against 0.82 and 0.71). RCP corrects
 # the radar with one adjustment field that reaches across the whole city; the twin's corrections
 # stay within 15 km of a sensor.
 #
 # ## 4. A winter storm in the twin
+# The heaviest step of the storm of 23 March 2024, all panels on one colour scale; triangles are the gauges.
 
 # %%
 fe = [i for i, (n, _, _) in enumerate(EVENTS) if n == FIG_EVENT][0]
@@ -253,16 +323,18 @@ for cf in ("L", "LPR"):
           f"(range {np.min(sp):.0f} to {np.max(sp):.0f})")
 
 # %% [markdown]
-# Slow: 8 to 9 km/h, where winter storms over New York usually move at several tens of km/h. The
-# twin was slow in Gothenburg too (Chapter 10). With rain covering the whole box, a small shift
-# barely changes the readings, so the links and stations give the velocity little to learn from.
+# Slow: 8 to 9 km/h (median), where winter storms over New York usually move at several tens of
+# km/h. The twin was slow in Gothenburg too (Chapter 10). With rain covering the whole box, a
+# small shift barely changes the readings, so the velocity has little to learn from.
 #
 # ## 5. Distillation in New York
-# Same as Chapter 11: a 216 k-weight U-Net sees only the link and station maps (C, P and where
-# each has data, at t, t-5 and t-10 min) and learns a teacher's map. The teacher runs over the
-# wet periods of the training and validation weeks (`tools/teacher_labels.py openmesh`). New
-# York's cube keeps only wet days, so a period also ends at every jump in the clock. Two seeds for
-# the twin and RCP teachers, one for the radar.
+# As in Chapter 11: a small fast network (the *student*, a U-Net with 216 k weights) sees only
+# the link and station maps (C, P and where each has data, at t, t-5 and t-10 min) and learns to
+# reproduce a slower *teacher*'s map. Three teachers: the twin, RCP and the radar. The twin runs
+# over the wet periods of the training and validation weeks (`tools/teacher_labels.py
+# openmesh`). New York's cube keeps only wet days, so a period also ends at every jump in the
+# clock. Two **seeds** (random starting weights) for the twin and RCP students, one for the
+# radar's.
 
 # %%
 f = CACHE / "teacher_openmesh.npz"
@@ -338,17 +410,19 @@ viz.save(fig, "12_students.png")
 plt.show()
 
 # %% [markdown]
-# Chapter 11's result does not transfer. In Gothenburg the twin was the best teacher (1.02); here
-# its students are the weakest after the radar's (about 0.83, and 25 % low at every gauge), well
-# behind their own teacher (0.58). The RCP students are the best students (0.56 and 0.57).
+# Chapter 11's result does not transfer. In Gothenburg the twin was the best teacher (1.02). Here
+# its students are the weakest after the radar's (about 0.83, and 25 % low), well behind their own
+# teacher (0.58). The RCP students are the best (0.56 and 0.57).
 #
-# The reason is what the teacher knows that the student cannot see. In Gothenburg the radar was
-# weak and the twin's map came mostly from the links, which the student also sees. In New York
-# the radar is good and carries the twin's map away from the 26 links; a student without radar
-# can only guess that part, and a guess trained on log(1 + R) errs low. The radar student, which
-# has to guess everything, is 39 % low. The RCP map is pinned to the stations, and the stations
-# are inputs, so more of it can be learned. Its validation loss is still the higher one; but the
-# gauges sit next to stations, not in the radar-only parts.
+# The reason is what the teacher knows that the student cannot see.
+# * In Gothenburg the radar was weak, and the twin's map came mostly from the links, which the
+#   student also sees.
+# * In New York the radar is good and carries the twin's map away from the 26 links. A student
+#   without radar can only guess that part, and a guess trained on log(1 + R) errs low. The radar
+#   student, which has to guess everything, is 39 % low.
+# * The RCP map is pinned to the stations, and the stations are inputs, so more of it can be
+#   learned. Its validation loss is still the higher one, but the gauges sit next to stations,
+#   not in the radar-only parts.
 #
 # I also tried rescaling each student so that its mean over the validation weeks matches its
 # teacher's. It helps the twin students (0.66 and 0.69) and ruins the RCP students (1.33): the
@@ -356,14 +430,19 @@ plt.show()
 #
 # %% [markdown]
 # ## 6. The radar's bias, unfrozen
-# Chapter 13 found a bug in this twin. The radar's log-bias b is part of the state, but nothing
-# makes it move between updates: it has no process noise. At the first update hundreds of radar
-# cells collapse its ensemble spread, and from then on it stays where it landed.
-# `tools/bias_fix_runs.py` reruns the ten storms with the two fixes of Chapter 13: a random walk
-# on the bias (`q_bias=0.02` per 5 min, like the one on the velocity), and the stations observed
-# in log space (`point_log`). A `+b` mix has only the first fix, a `+` mix has both (P has no
-# radar, so P+ has only the second). The cell checks first that the rerun of the plain LPR twin is
-# identical to the run in section 3.
+# Chapter 13 found a bug in this twin. The radar's log-bias b (the radar reads $e^b$ times the
+# rain) is part of the state, but nothing makes it move between updates: it has no process
+# noise. At the first update hundreds of radar cells collapse its ensemble spread, and from then
+# on it stays where it landed.
+#
+# `tools/bias_fix_runs.py` reruns the ten storms with the two fixes of Chapter 13:
+# * a random walk on the bias, a small random step every 5 minutes (`q_bias=0.02`, like the one
+#   on the velocity), so it can keep learning;
+# * the stations observed in log space (`point_log`).
+#
+# A `+b` mix has only the first fix, a `+` mix has both (P has no radar, so P+ has only the
+# second). The cell first checks that the rerun of the plain LPR twin is identical to section 3.
+# The figure shows the learned radar factor $e^b$ in every storm, frozen (grey) and free (blue).
 
 # %%
 NET, FIG_PREFIX = "openmesh", "12"
@@ -407,36 +486,33 @@ plt.show()
 # * The bias is frozen here too: 0.82 to 0.89, set at the first update.
 # * Unfrozen, it **runs off**. In every storm the factor climbs to 1.7 to 2.6 ("the radar reads
 #   twice too high"), while the MRMS radar reads 0.72 to 1.51 times the gauges per storm and 27 %
-#   low overall. The twin divides the radar by that factor and ends 52 to 71 % low. The full twin's now map falls from 0.58 to 0.84
-#   (0.79 with the stations in log space), and links + radar from 0.83 to 1.25.
+#   low overall. The twin divides the radar by that factor and ends 52 to 71 % low.
+# * The full twin's now map falls from 0.58 to 0.84 (0.79 with the stations in log space too),
+#   and links + radar from 0.83 to 1.25.
 # * Stations in log space alone change little (P now map 0.95 to 0.94).
 #
 # Why the difference from Gothenburg? A bias that may move can only be learned if something else
-# fixes the rain level. In Gothenburg 358 links in the scored area do that. Here the radar supplies
-# almost all the observations, and a few dozen links and stations spread over a 240 km box cannot
-# hold the level. The random walk adds a little uncertainty every 5 minutes; the radar alone
+# fixes the rain level. In Gothenburg 358 links in the scored area do that. Here the radar
+# supplies almost all the observations, and a few dozen links and stations in a 240 km box cannot
+# hold the level. The random walk adds a little uncertainty every 5 minutes. The radar alone
 # cannot tell a wetter field from a radar that reads high, so the bias drifts and nothing brings
 # it back.
 #
 # So the numbers of this chapter stand, and Chapter 13's fix does not carry over. Here the frozen
-# bias, a fixed calibration of about 0.85, was the safer choice. A bias that is allowed to move
-# needs ground sensors that pin the level, or a pull back towards 1 (not tried here).
+# bias, a fixed calibration of about 0.85, was the safer choice. A bias that may move needs
+# ground sensors that pin the level, or a pull back towards 1 (not tried here).
 #
-# ## Conclusions
-# * The ranking of maps flips with the city. In Gothenburg links were the best sensor and the
-#   radar the worst; in New York the stations are the best sensor and the radar alone beats the
-#   links. The radar merged with stations and links (RCP) is the best map in both.
-# * The same twin, untuned, ties IDW with all sensors (0.58) and is behind RCP (0.43). Near
-#   stations its now map is as good as RCP; far from every sensor it has only the radar.
-# * A links-only twin needs links near the place it is scored. With 26 links 4 to 14 km from the
-#   gauges it fails (1.43), where plain IDW of the same links holds up in wide winter rain. A
-#   longer localisation, larger noise or longer memory does not fix it.
-# * Distillation depends on what the teacher used that the student cannot see. A twin that leans
-#   on a good radar is a poor teacher for a radar-free student (0.83, 25 % low); on New York data,
-#   the merged product RCP is the better teacher (0.56 to 0.57).
-# * The radar's bias was frozen at its first estimate here too. Unfrozen (Chapter 13's fix), it
-#   runs off to twice its value and the full twin falls from 0.58 to 0.84: with few ground
-#   sensors the radar's bias cannot be told apart from the rain level.
+# ## Summary
+# * **The ranking flips with the city.** Gothenburg: links best, radar worst. New York: stations
+#   best (0.55), radar alone (0.83) beats links (0.97). RCP is the best map in both (0.43 here).
+# * **The untuned twin ties IDW** with all sensors (0.58 each), behind RCP. Near stations its now
+#   map is as good as RCP; far from every sensor it has only the radar.
+# * **A links-only twin needs links near the gauges.** With the gauges 4 to 14 km from any link it
+#   fails (1.43), while IDW of the same links holds up in wide winter rain (0.97).
+# * **Distillation does not transfer.** A twin that leans on a good radar is a poor teacher for a
+#   radar-free student (0.83, 25 % low); RCP is the better teacher here (0.56 to 0.57).
+# * **Unfreezing the radar bias hurts here** (0.58 to 0.84): with few ground sensors the radar's
+#   bias cannot be told apart from the rain level.
 # * Four gauges, two of them far from everything, are a thin exam. Differences under about 0.05
 #   should not be read as real.
 #

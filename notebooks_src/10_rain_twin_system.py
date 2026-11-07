@@ -2,22 +2,35 @@
 # # Chapter 10 · Project: one twin, three kinds of sensor (Gothenburg, summer 2015)
 # 2D · first run about 40 min, then cached · *Rain twin, part 4*
 #
+# **In plain words.** A city has three kinds of rain sensor: phone-network radio links, home
+# weather stations and a weather radar. Each one is wrong in its own way. This chapter feeds all
+# three into one digital twin and asks whether its rain map is better than a simple one-shot
+# merge of the same sensors. The answer: the twin comes close but does not win. Its value lies
+# elsewhere: it tracks storm motion and runs through time, which makes it a good teacher for
+# Chapter 11.
+#
 # Chapters 8 and 9 used links only, on 8 days. Here the twin gets the whole summer of 2015 and
-# every sensor Gothenburg has:
+# every sensor Gothenburg has. Each sensor type has a one-letter code, used in the rest of the
+# chapter:
 #
 # | letter | sensor | what it sees | count |
 # |---|---|---|---|
-# | **L** | commercial microwave links | path-averaged rain, from FieldSense's RNN retrieval | 358 |
-# | **P** | personal weather stations (Netatmo), after quality control | rain in a bucket | 27 cells |
-# | **R** | SMHI C-band radar | rain rate on 2 km cells, every 5 min | 1540 cells |
-# | | 10 city gauges | **never assimilated**: they only score | 10 |
+# | **L** | commercial microwave links (CMLs, Chapter 7): radio links between phone masts; rain weakens the signal | average rain along the path, turned from signal loss into rain by FieldSense's RNN (a recurrent neural network) | 358 |
+# | **P** | personal weather stations (PWS, Netatmo) on homes, after quality control | rain in a small bucket | 27 cells |
+# | **R** | weather radar of SMHI, the Swedish weather service | rain rate on 2 km cells, every 5 min | 1540 cells |
+# | | 10 city gauges | **never assimilated** (never fed to any map): they only score | 10 |
 #
-# All of it comes from the 5-minute data cube that FieldSense's `multisensor_nowcasting` project
-# builds, read by `raintwin.cube.Cube`. That project's sister study (`multisensor_maps`) already
-# answered "what is the best *static* map from these sensors": the radar adjusted by the
-# residuals at links and stations, product **RCP**. It is the benchmark here, scored on the
-# same 10 storms (FieldSense's study storms, all in the test weeks) with the same rule: hourly
-# NRMSE at the 10 city gauges, RMSE divided by the mean gauge rain.
+# A mix is written by its letters: **LPR** is the twin with all three, **LR** links and radar.
+#
+# All the data come from the 5-minute data cube built by FieldSense's `multisensor_nowcasting`
+# project, read by `raintwin.cube.Cube`. A sister study (`multisensor_maps`) already found the
+# best *static* map from these sensors. A static map is made afresh at each time step, with no
+# memory of earlier steps. The best one is **RCP**: the radar (R) corrected by its misses at the
+# links (C, for CML) and the stations (P). RCP is the benchmark here.
+#
+# **Score.** Hourly **NRMSE** at the 10 city gauges: the root-mean-square error divided by the
+# mean gauge rain (Chapter 7). Lower is better; 1.0 means the typical error is as large as the
+# mean rain. It is computed on FieldSense's 10 study storms, all in the test weeks.
 #
 # **Questions**
 # 1. Which sensor mix gives the twin its best map, and does the twin beat the static merge?
@@ -68,15 +81,46 @@ viz.save(fig, "10_network.png")
 plt.show()
 
 # %% [markdown]
-# The links and gauges sit in the city; the stations are spread a bit wider; the radar covers
-# everything. Every gauge is within a few km of a link, so near-link accuracy is what the score
-# rewards.
+# The colour is the radar's total rain over the 10 storms; black lines are links, orange squares
+# stations, blue triangles the scoring gauges. Links and gauges sit in the city, the stations a
+# bit wider, and the radar covers everything. Every gauge is within a few km of a link, so the
+# score rewards accuracy near the links.
 #
 # ## 2. Scoring rule and the static benchmark
-# Each map is read at the gauge's cell, summed to hourly rain, and compared with the gauge.
+# Each map is read at the gauge's cell, summed to hourly rain and compared with the gauge.
 # FieldSense's cube stores its static maps for every step, so they can be scored first:
-# **R** radar, **C** link IDW, **P** station IDW, **CP** both, and the radar adjusted by the
-# misses at links (**RC**), stations (**RP**) or both (**RCP**).
+#
+# | code | static map |
+# |---|---|
+# | **R** | radar alone |
+# | **C**, **P**, **CP** | IDW (inverse-distance weighting, Chapter 7) of the links, of the stations, of both |
+# | **RC**, **RP**, **RCP** | radar corrected by its misses at the links, the stations, or both |
+#
+# **How "radar corrected by its misses" works.** A radar sees the whole area but its level is
+# often off. Ground sensors are accurate but few. So, at each ground sensor, take the miss
+# (sensor minus radar), spread the misses over the map by IDW, and add them to the radar. A
+# small example on a line, with three ground sensors and one gauge to check:
+
+# %%
+ex_x = np.array([2.0, 5.0, 9.0])            # ground sensors at these positions [km]
+ex_true = np.array([4.0, 8.0, 6.0])         # true rain there [mm/h]
+ex_radar = 0.7 * ex_true                    # the radar reads 30 % low everywhere
+ex_xg, ex_true_g = 6.5, 10.0                # the check gauge sits under a shower...
+ex_radar_g = 0.7 * ex_true_g                # ...that the radar sees, 30 % low
+ex_w = 1 / (ex_x - ex_xg) ** 2              # IDW weights at the gauge
+ex_w /= ex_w.sum()
+ex_miss = ex_true - ex_radar                # sensor minus radar
+print("misses at the sensors:", ex_miss.round(2), "  IDW weights at the gauge:", ex_w.round(2))
+print(f"at the gauge (truth {ex_true_g:.1f} mm/h):")
+print(f"  radar alone                  {ex_radar_g:5.2f}")
+print(f"  IDW of the ground sensors    {ex_w @ ex_true:5.2f}")
+print(f"  radar + IDW of its misses    {ex_radar_g + ex_w @ ex_miss:5.2f}")
+
+# %% [markdown]
+# The radar has the shape (a shower at the gauge) but the wrong level; the sensors have the level
+# but miss the shower, since none of them sits under it. The corrected radar keeps the shape and
+# takes the level from the sensors, so it lands closest (9.2 against a true 10). RCP does this on
+# the 2 km grid, with links and stations as the ground sensors.
 
 # %%
 SPIN = 12                                                     # one hour of spin-up before a storm
@@ -108,35 +152,52 @@ for p in ("R", "C", "P", "CP", "RC", "RP", "RCP"):
 print(pd.DataFrame(table).T.round(2))
 
 # %% [markdown]
-# The radar alone is the worst map at the gauges (NRMSE 1.47; FieldSense's report has the same
-# number). Links alone are much better (1.07). The radar adjusted with links and stations is
-# the best, **0.99**. That is the bar.
+# (Columns: `nrmse`; `corr`, the hourly correlation; `bias`, total map rain over total gauge rain
+# minus 1; `corr5`, the correlation at 5 minutes.)
+#
+# The radar alone is the worst map at the gauges (NRMSE 1.47, as in FieldSense's report). Links
+# alone are much better (1.07). The radar corrected with links and stations is the best,
+# **0.99**. That is the bar.
 #
 # ## 3. The twin with every sensor mix
-# `raintwin.system.run(cube, steps, "LPR")` builds one `RainTwin` on the cube grid and adds an
-# observation set for each letter:
+# The twin is the ensemble Kalman filter (**EnKF**, Chapter 3) of Chapters 7 to 9: 40 copies of
+# the rain field ("members") that move with the storm and are pulled towards each new reading.
+# Their average is the twin's map (the **mean**), their scatter its uncertainty (the
+# **spread**). `raintwin.system.run(cube, steps, "LPR")` builds one such twin on the cube grid and
+# adds one set of observations per letter:
 #
 # * **L**: path averages of rain, error 0.3 mm/h + 15 %.
-# * **P**: point readings in the station's cell, error 0.5 mm/h + 30 % (buckets under trees,
-#   on balconies).
-# * **R**: every other radar cell, observed **in log space**: the radar reading becomes
-#   log(R + 1) and is compared with the twin's own log state. That observation is linear in the
-#   state, so the Kalman update is exact for it. When the radar is not the only sensor, its
-#   bias is a state parameter too.
+# * **P**: point readings in the station's cell, error 0.5 mm/h + 30 % (buckets under trees, on
+#   balconies).
+# * **R**: every other radar cell, observed **in log space** (Chapter 7): the reading becomes
+#   log(R + 1) and is compared with the twin's own log state. This observation is linear in the
+#   state, so the Kalman update is exact for it. When other sensors are present, the radar's bias
+#   is a state parameter too.
+#
+# **Why log space matters for a sharp radar.** Say the twin has 5 mm/h in a cell and the radar
+# 40 mm/h, and the update moves halfway between them.
+# * In rain units, halfway is (5 + 40) / 2 = **22.5** mm/h, and a "±50 %" radar error is ±20 mm/h
+#   here but ±0.5 mm/h in a 1 mm/h drizzle.
+# * In log units, halfway is the geometric mean, $\sqrt{(5+1)(40+1)} - 1 =$ **14.7** mm/h, and a
+#   factor-of-2 error has the same size at every rain rate.
+#
+# So in log space one bright radar cell pulls less hard, and its errors are weighed the same in
+# drizzle and downpour.
 #
 # Three settings changed from Chapter 8, each for a reason found on these storms:
-# * The log offset r0 is 1 mm/h instead of 0.1. With 0.1, members near zero rain have almost no
-#   spread in rain units, so a link reading 5 mm/h barely moves them, and a storm that starts dry
-#   is never picked up (NRMSE 2.97 for links only).
-# * The speed is capped at 60 km/h. Without the cap the velocity, updated by hundreds of
+# * **Log offset r0 = 1 mm/h** instead of 0.1. With 0.1, members near zero rain have almost no
+#   spread in rain units, so a link reading 5 mm/h barely moves them. A storm that starts dry is
+#   then never picked up (NRMSE 2.97 for links only).
+# * **Speed capped at 60 km/h.** Without the cap the velocity, updated by hundreds of
 #   observations without localization, sometimes ran off.
-# * Radar in rain space (error 1 mm/h + 50 %) left the radar-only twin 40 % low and made one storm
-#   overshoot; the log-space observation fixes the overshoot.
+# * **Radar in log space.** In rain space (error 1 mm/h + 50 %) it left the radar-only twin 40 %
+#   low and made one storm overshoot.
 #
-# Every run also makes the **now map** of Chapter 9: the twin mean plus a 3 km IDW of what it
-# misses at the links and stations.
+# Every run also makes the **now map** of Chapter 9: the twin mean plus a 3 km IDW of what the
+# mean misses at the links and stations.
 #
-# The ten storms times six mixes take about 35 minutes, so the results are cached.
+# Ten storms times six mixes take about 35 minutes, so the results are cached. `E:LP` is the
+# radar-error twin of section 4.
 
 # %%
 CONFIGS = ["L", "P", "R", "LR", "LPR"]
@@ -188,21 +249,20 @@ viz.save(fig, "10_scores.png")
 plt.show()
 
 # %% [markdown]
-# **Reading the table.**
+# **Reading the table and the chart** (sorted, best at the top; the dashed line is RCP).
 # * The best twin maps are the now maps with links: about **1.05**. That beats every static map
-#   that does not use the radar (link IDW 1.07, links + stations 1.06), and loses to the static
-#   radar merges (RC 1.02, RCP 0.99).
-# * The twin mean on its own is worse (1.15 with links). It is smooth: 40 members with 6 km noise
+#   without radar (link IDW 1.07, links + stations 1.06) and loses to the radar merges (RC 1.02,
+#   RCP 0.99).
+# * The twin mean alone is worse (1.15 with links). It is smooth: 40 members with 6 km noise
 #   cannot hold a 2 km convective cell. The now map's local correction puts the cells back.
-# * Stations are weak in this twin. Alone, the twin mean is 60 % low at the gauges, because
-#   between the 27 station cells it falls back to the background. Added to links they do not
-#   help.
+# * Stations are weak in this twin. Alone, the twin mean is 60 % low at the gauges: between the
+#   27 station cells it falls back to the background. Added to links they do not help.
 # * The radar helps the twin little. Section 4 shows why.
 #
 # ### Storm by storm: where does the merge win?
-# One score over ten storms hides how the storms differ. Below, the score of each storm on its
-# own, for link IDW, the static merge RCP and the links-only twin, plus each storm's share of
-# the gap between the twin and RCP in squared error (the sum that NRMSE is made of).
+# One score over ten storms hides how they differ. Below: each storm's own score for link IDW,
+# RCP and the links-only twin, and each storm's share of the twin's gap to RCP in squared error
+# (the sum that NRMSE is made of).
 
 # %%
 STORM_H = pd.Series(np.concatenate([np.full(st.size - SPIN, i) for i, st in enumerate(steps)]),
@@ -235,19 +295,19 @@ print(f"\nRCP better than the twin in {(PS['static RCP'] < PS['twin L (now map)'
       f"the two largest shares of the gap add up to {np.sort(PS['share of gap'])[-2:].sum():.0%}")
 
 # %% [markdown]
-# * RCP is better than the twin in most storms, but in most of them only by a hair.
-# * Nearly 80 % of RCP's lead comes from **two storms**, 2 June and 28 July (about 30 hours
-#   each). They are neither the most intense (the end of August has higher rates) nor the
-#   longest (7 July lasts 41 hours and adds almost nothing to the gap). What sets them apart is
-#   an open question (a map of where RCP and the twin differ most in those two storms would be the next check).
-# * So "the merge beats the twin" is mostly a statement about those two storms. With ten storms,
-#   one or two of them can decide the table; the bootstrap in `tools/extend_runs.py A` puts a
-#   95 % range of about 0.75 to 1.3 on every map's total score, while the *paired* difference
-#   twin minus RCP stays between about 0.0 and 0.11.
+# * RCP beats the twin in 7 of 10 storms, in most of them by a hair.
+# * 77 % of RCP's lead comes from **two storms**, 2 June and 28 July (about 30 hours each). They
+#   are neither the most intense (late August has higher rates) nor the longest (7 July lasts 41
+#   hours and adds almost nothing). What sets them apart is open; a map of where RCP and the twin
+#   differ most in those storms would be the next check.
+# * With ten storms, one or two can decide the table. A bootstrap over storms
+#   (`tools/extend_runs.py A`) puts a 95 % range of about 0.75 to 1.3 on every map's score. The
+#   *paired* difference, twin minus RCP on the same storms, is much tighter: about 0.0 to 0.11.
 #
 # ## 4. A smooth twin and a sharp radar
 # The radar has the structure the twin lacks, but the twin can only hold a smooth version of it.
-# On the heaviest hour of 28 July:
+# The five panels show the heaviest step of 28 July on one colour scale; the last one is the
+# twin's spread. Compare the peaks:
 
 # %%
 r = runs["LPR"]["maps"]
@@ -274,19 +334,20 @@ print(f"peak rain: radar {np.nanmax(fields[0][0]):.1f}, RCP {np.nanmax(fields[1]
       f"twin mean {np.nanmax(fields[2][0]):.1f}, now map {np.nanmax(fields[3][0]):.1f} mm/h")
 
 # %% [markdown]
-# The twin keeps the shape of the storm and loses more than half of the peak; the now map gets
-# some of it back near the links. That is the price of a
-# filter built on a 40-member ensemble with a smooth noise model: it can only represent what its
-# ensemble spans.
+# The twin keeps the shape of the storm but loses more than half of the peak (24.5 against the
+# radar's 59.2 mm/h); the now map gets some of it back near the links (38.8). That is the price of
+# a 40-member ensemble with a smooth noise model: it can only represent what its members span.
 #
 # **A different design: twin the radar's error, not the rain.** `RadarErrorTwin` keeps the radar
 # as the detailed picture and makes its *correction* the state:
 #
 # $$R(x,t) = \big(R_\text{radar}(x,t) + 0.5\big)\,e^{z(x,t)} - 0.5$$
 #
-# The state z is a smooth log-factor, moved with the storm, relaxing back to zero over 3 hours,
-# and corrected by the links and stations. This is the static merge made dynamic: the correction
-# found an hour ago is carried along instead of forgotten. In the table it is `twin E:LP`.
+# The state z is a smooth log-factor: $e^z = 1.5$ means "the radar is 50 % low here". It moves
+# with the storm, relaxes back to zero over 3 hours and is corrected by the links and stations.
+# This is the static merge with a memory: the correction found an hour ago is carried along
+# instead of forgotten. In the table it is `twin E:LP`. Below, its rain map and its correction
+# factor (orange: radar raised, blue: lowered).
 
 # %%
 for key in ("twin E:LP (mean)", "twin E:LP (now map)", "twin LPR (now map)", "static RCP", "static RC"):
@@ -307,15 +368,16 @@ viz.save(fig, "10_error_twin.png")
 plt.show()
 
 # %% [markdown]
-# The radar-error twin keeps the radar's peaks, and its now map scores about like the rain twin's,
-# still behind the static merge. On these storms the extra machinery buys no accuracy *at the
-# gauges* over FieldSense's static RCP.
+# The radar-error twin keeps the radar's peaks. Its now map scores about like the rain twin's
+# (1.08 against 1.06), still behind RCP (0.99). On these storms the extra machinery buys no
+# accuracy *at the gauges* over the static merge.
 #
 # ## 5. What the twin adds that a static map cannot
 # Accuracy at 10 gauges is only one column. Two others:
 #
-# **Motion.** Every twin learns the storm velocity from its sensors. Compare with the motion of the
-# radar itself (phase correlation of frames 30 minutes apart, in 4 km/h steps):
+# **Motion.** Every twin learns the storm velocity (x and y, in km/h) from its sensors. Compare it
+# with the motion of the radar picture itself, found by phase correlation of frames 30 minutes
+# apart (the shift that best lines up two frames), in 4 km/h steps:
 
 # %%
 def radar_motion(F, lag=6):
@@ -349,13 +411,27 @@ for j, lab in ((1, "twin L"), (2, "twin LPR")):
           f"median speed ratio {np.median(np.hypot(*m_[:, j].T) / np.hypot(*m_[:, 0].T)):.2f}")
 
 # %% [markdown]
-# With the radar in the state the twin's motion is closer to the radar's, in direction and speed.
-# With links only the direction is often far off and the speed too low: a network 30 km across
-# sees a storm for only an hour, and the filter is slow to move its velocity. Both twins are
-# slower than the radar's estimate, which itself comes in coarse 4 km/h steps.
+# With the radar in the state the twin's motion is closer to the radar's (median direction error
+# 22 degrees, speed 0.70 of the radar's). With links only the direction is often far off and the
+# speed too low (45 degrees, 0.37): a network 30 km across sees a storm for only an hour, and the
+# filter is slow to move its velocity. Both twins are slower than the radar's estimate, which
+# itself comes in coarse 4 km/h steps.
 #
-# **Uncertainty.** The twin gives a spread with every map. Is it honest? If it were, about 95 %
-# of gauge readings would fall within the twin mean ± 2 spreads.
+# **Uncertainty.** The twin gives a spread with every map. Is it honest? An honest spread is one
+# whose intervals catch the truth as often as they claim. A toy first: the true error has a
+# standard deviation of 1, but the ensemble claims 0.41.
+
+# %%
+ex_rng = np.random.default_rng(10)
+ex_err = ex_rng.normal(0, 1.0, 10_000)        # true errors of 10 000 forecasts
+for ex_claim in (1.0, 0.41):
+    ex_cov = np.mean(np.abs(ex_err) <= 1.645 * ex_claim)
+    print(f"claimed spread {ex_claim:.2f}: the 90 % interval (± 1.645 spread) catches {ex_cov:.0%} of the truths")
+
+# %% [markdown]
+# A spread 2.4 times too small turns a "90 %" interval into a coin toss. Now the real twin, with
+# the usual two-spread interval: if the spread were right, about 95 % of gauge readings would
+# fall within the twin mean ± 2 spreads.
 
 # %%
 sp = np.concatenate([runs["LPR"]["maps"]["spread"][SPIN:][:, GI[0], GI[1]]])
@@ -366,21 +442,26 @@ print(f"28 July, wet 5-min steps: {np.mean(np.abs(g[ok] - mn[ok]) <= 2 * sp[ok])
       f"inside mean ± 2 spread (95 % if the spread were right)")
 
 # %% [markdown]
-# The spread is far too small. An ensemble of 40 members spans only the errors its noise model
-# allows, and that model was set for the sensors, not for a gauge 1 km from the nearest link,
-# where sub-cell rain variability dominates. It is still useful as a *relative* map (it is large where no sensor
-# looks and during heavy rain), and Chapter 11 shows it can be learned too.
+# Only 15 %, far worse than the toy. An ensemble of 40 members spans only the errors its noise
+# model allows. That model was set for the sensors, not for a gauge 1 km from the nearest link,
+# where rain varies within a 2 km cell. The spread is still useful as a *relative* map (large
+# where no sensor looks and in heavy rain), and Chapter 11 shows it can be learned too.
 #
 # %% [markdown]
 # ## 6. The radar's bias, unfrozen
-# Chapter 13 found a bug in this twin. The radar's log-bias b is part of the state, but nothing
-# makes it move between updates: it has no process noise. At the first update hundreds of radar
-# cells collapse its ensemble spread, and from then on it stays where it landed.
-# `tools/bias_fix_runs.py` reruns the ten storms with the two fixes of Chapter 13: a random walk
-# on the bias (`q_bias=0.02` per 5 min, like the one on the velocity), and the stations observed
-# in log space (`point_log`). A `+b` mix has only the first fix, a `+` mix has both (P has no
-# radar, so P+ has only the second). The cell checks first that the rerun of the plain LPR twin is
-# identical to the run in section 3.
+# Chapter 13 found a bug in this twin. The radar's log-bias b (the radar reads $e^b$ times the
+# rain) is part of the state, but nothing makes it move between updates: it has no process
+# noise. At the first update hundreds of radar cells collapse its ensemble spread, and from then
+# on it stays where it landed.
+#
+# `tools/bias_fix_runs.py` reruns the ten storms with the two fixes of Chapter 13:
+# * a random walk on the bias, a small random step every 5 minutes (`q_bias=0.02`, like the one
+#   on the velocity), so it can keep learning;
+# * the stations observed in log space (`point_log`).
+#
+# A `+b` mix has only the first fix, a `+` mix has both (P has no radar, so P+ has only the
+# second). The cell first checks that the rerun of the plain LPR twin is identical to section 3.
+# The figure shows the learned radar factor $e^b$ in every storm, frozen (grey) and free (blue).
 
 # %%
 NET, FIG_PREFIX = "openmrg", "10"
@@ -423,30 +504,31 @@ plt.show()
 # **Reading the rerun.**
 # * The bug is real. Frozen, the radar factor is 0.87 to 0.93 in every storm, set by the first
 #   update. With the random walk it moves, between 0.5 and 1.8 within a storm. It does not follow
-#   the radar's actual error per storm, though (radar / gauges 0.59 to 1.70): the links set the
-#   level, and the bias only takes up what is left over.
-# * The twin **mean** gets better (1.26 with the frozen bias, 1.17 with the random walk, 1.14 with
-#   the stations in log space as well). The **now map** does not change (1.06 in all three), and
-#   neither does LR (1.05). The now map's local correction at the links already absorbs a wrong
-#   level, so the bias barely reaches the gauges.
+#   the radar's actual error per storm (radar / gauges 0.59 to 1.70): the links set the level,
+#   and the bias only takes up what is left over.
+# * The twin **mean** gets better: 1.26 frozen, 1.17 with the random walk, 1.14 with the stations
+#   in log space as well. The **now map** does not change (1.06 in all three), nor does LR (1.05).
+#   The now map's correction at the links already absorbs a wrong level.
 # * Stations in log space alone help a little (P now map 1.32 to 1.31).
 #
 # So the numbers of this chapter stand. The frozen bias acted as a fixed radar calibration of
-# about 0.9, and that was harmless here, because 358 links pin the rain level. Chapter 12 shows
-# that this does not hold everywhere.
+# about 0.9, which was harmless here because 358 links pin the rain level. Chapter 12 shows that
+# this does not hold everywhere.
 #
-# ## Conclusions
-# | | result on the 10 storms |
-# |---|---|
-# | best static map (FieldSense RCP) | NRMSE 0.99 |
-# | best twin map (now map, links in the state) | about 1.05, better than any static map without radar |
-# | twin mean alone | 1.15 or worse: too smooth for convective cells |
-# | radar in the twin | in log space, or as the base of a radar-error twin; neither beats RCP at the gauges |
-# | motion | learned; closer to the radar's when the radar is in the state |
-# | spread | far too narrow in absolute terms (15 % coverage where 95 % is expected, 28 July) |
-# | radar bias | frozen at its first estimate (about 0.9); unfreezing it improves the mean (1.26 to 1.14), not the now map (1.06) |
+# ## Summary
+# * **Benchmark:** the static merge RCP (radar corrected at links and stations) scores NRMSE
+#   **0.99**; the radar alone 1.47.
+# * **Best twin map:** the now map with links, about **1.05**. It beats every static map without
+#   radar (1.06 to 1.13) but not RCP. The twin mean alone (1.15 or worse) is too smooth for
+#   convective cells.
+# * **Radar in the twin:** best in log space, or as the base of a twin of the radar's error
+#   (1.08). Neither beats RCP at the gauges.
+# * **What only the twin gives:** storm motion (closer to the radar's when the radar is in the
+#   state) and a spread, which is far too narrow (15 % of readings inside ± 2 spreads, where 95 %
+#   is expected).
+# * **Radar bias:** frozen at about 0.9 by the first update. Unfreezing it improves the mean
+#   (1.26 to 1.14), not the now map (1.06).
 #
-# So the twin is not the best *map maker* when a good radar merge is available. It is a
-# **system**: one state that takes any sensor, holds motion and uncertainty, and runs through
-# time. That makes it a good *teacher*. Chapter 11 distils it into a network that needs no radar
-# and makes a map in two milliseconds.
+# The twin is not the best *map maker* when a good radar merge is available. It is a **system**:
+# one state that takes any sensor, holds motion and uncertainty, and runs through time. That
+# makes it a good *teacher*. Chapter 11 distils it into a fast network that needs no radar.
