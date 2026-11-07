@@ -2,6 +2,12 @@
 # # Chapter 2 · Closing the gap in 1D: calibration and the Kalman filter
 # 1D
 #
+# **In plain words.** A simulation is only as good as the numbers you feed it. Here we let the
+# sensor readings correct those numbers. First, we look back at a recorded experiment and ask which
+# material property and heater power best explain what the thermometers saw. Then we build a twin
+# that keeps listening: every time a new reading arrives, it nudges its picture of the whole rod
+# and its guess of the heater power. Both methods also say how sure they are.
+#
 # Chapter 1 ended with an open-loop twin that drifted because it had the **wrong parameters** and
 # the **wrong input**. This chapter fixes both, in two parts:
 #
@@ -10,20 +16,22 @@
 # | **A. Calibration** | nonlinear least squares | once, offline, on recorded data | constant parameters such as $\alpha$ |
 # | **B. Kalman filter** | sequential Bayesian update | continuously, every time data arrive | the state and inputs that change over time |
 #
-# Builds on Chapter 1 (the heat equation, `Heat1D`, $H$ and $R$). Some linear algebra
-# helps (matrix products, inverse), and so does knowing what a Gaussian distribution is.
+# Builds on Chapter 1 (the heat equation, `Heat1D`, $H$ and $R$) and on Chapter 0 (Gaussian
+# noise, least-squares line fit, the 1-number Kalman update).
 #
 # %% [markdown]
 # ---
 # # Part A · Calibration: learning parameters from data
 #
 # ## A0. The idea: why least squares?
-# The **forward problem** is easy: pick parameters $\theta$, run the simulator, read off the
-# predicted sensor values $H u_k(\theta)$. The **inverse problem** goes backwards: given the
-# measured $y_{k}$, which $\theta$ produced them?
+# The **forward problem** is easy: pick parameters $\theta$ (here $\theta = (\alpha, P)$,
+# diffusivity and heater power), run the simulator, read off the predicted sensor values
+# $H u_k(\theta)$. The **inverse problem** goes backwards: given the measured $y_{k}$, which
+# $\theta$ produced them?
 #
 # Our noise model from Chapter 1 says each reading is the truth plus Gaussian noise of size $\sigma$.
-# So the probability (*likelihood*) of seeing the data if $\theta$ were true is
+# So the probability (*likelihood*) of seeing the data if $\theta$ were true is a product over
+# times $k$ and sensors $j$:
 #
 # $$p(y\mid\theta) \propto \prod_{k,j}\exp\!\Big(-\frac{(y_{k,j} - [Hu_k(\theta)]_j)^2}{2\sigma^2}\Big).$$
 #
@@ -33,7 +41,7 @@
 #
 # Dividing by $\sigma$ makes each residual unitless. "Residual = 1" means "off by one noise
 # standard deviation". At the true $\theta$, a good fit has $J \approx \tfrac12 \times$ (number of
-# readings).
+# readings), because each squared residual is about 1 on average.
 
 # %%
 import sys; sys.path.insert(0, "..")
@@ -52,9 +60,29 @@ viz.set_style()
 rng = np.random.default_rng(3)
 
 # %% [markdown]
+# **A tiny example.** Three readings of one constant temperature, noise $\sigma = 0.1$. Compare two
+# candidate values $\theta = 1.0$ and $\theta = 1.2$:
+
+# %%
+ex_y, ex_sig = np.array([1.02, 0.95, 1.07]), 0.1
+for ex_th in [1.0, 1.2]:
+    ex_r = (ex_y - ex_th) / ex_sig
+    print(f"theta = {ex_th}: residuals = {ex_r},  J = {0.5 * np.sum(ex_r**2):.3f}")
+ex_J = lambda th: 0.5 * np.sum(((ex_y - th) / ex_sig) ** 2)
+print(f"likelihood ratio p(y|1.0) / p(y|1.2) = exp(J(1.2) - J(1.0)) = {np.exp(ex_J(1.2) - ex_J(1.0)):.0f}")
+print(f"the J-minimising theta is the mean of the readings: {ex_y.mean():.4f}")
+
+# %% [markdown]
+# A smaller $J$ means a more likely $\theta$: here $\theta = 1.0$ is over a hundred times more
+# likely than $1.2$. For a constant, the best $\theta$ is just the average. For the rod, $Hu_k(\theta)$
+# comes from a simulator, so we need an optimiser to find the minimum.
+
+# %% [markdown]
 # ## A1. Setup: two unknowns
 # Reality: diffusivity $\alpha^\star=0.012$ and heater power $P^\star = 0.7$ (constant this time).
-# The twin knows the heater's location and shape but not $\alpha$ or $P$.
+# The twin knows the heater's location and shape but not $\alpha$ or $P$. Six evenly spaced
+# sensors with noise $\sigma = 0.01$ record 200 steps of $\Delta t = 0.05$. (In Part B the letter
+# $P$ is reused for the Kalman covariance; the context makes clear which is meant.)
 
 # %%
 NX, DT, NSTEP = 61, 0.05, 200
@@ -101,12 +129,30 @@ plt.show()
 # **Gauss-Newton**. Here is the whole idea in three lines:
 #
 # 1. **Linearise** the residuals around the current guess: $r(\theta + \delta) \approx r(\theta) + J\,\delta$,
-#    where the Jacobian $J_{i} = \partial r_i/\partial\theta$.
+#    where the **Jacobian** $J_{i} = \partial r_i/\partial\theta$ says how fast each residual
+#    changes when the parameter moves. (Here $J$ is a matrix, not the cost.)
 # 2. The linearised cost $\tfrac12\|r + J\delta\|^2$ is a parabola in $\delta$. Its minimum solves
 #    the **normal equations** $\;(J^\top J)\,\delta = -J^\top r$.
 # 3. Take the step $\theta \leftarrow \theta + \delta$ and repeat.
 #
-# We code it for the single parameter $\alpha$, with the Jacobian from a finite difference
+# With one parameter, $J$ is a column and the normal equations are one division:
+# $\delta = -\sum_i J_i r_i / \sum_i J_i^2$. A toy model first: $y = e^{-a t}$ at
+# $t = 0, 1, 2, 3$, noise-free data made with $a = 0.5$, starting from the guess $a = 0.2$:
+
+# %%
+ex_t = np.array([0.0, 1.0, 2.0, 3.0])
+ex_data = np.exp(-0.5 * ex_t)
+ex_a = 0.2
+for ex_it in range(4):
+    ex_res = np.exp(-ex_a * ex_t) - ex_data              # residuals r_i
+    ex_jac = -ex_t * np.exp(-ex_a * ex_t)                # J_i = d r_i / d a
+    ex_step = -(ex_jac @ ex_res) / (ex_jac @ ex_jac)
+    ex_a += ex_step
+    print(f"iter {ex_it+1}: step = {ex_step:+.4f}  ->  a = {ex_a:.6f}")
+
+# %% [markdown]
+# The steps shrink fast: near the answer, each iteration roughly doubles the number of correct
+# digits. Now the same loop on the rod, for the single parameter $\alpha$, with the Jacobian from a finite difference
 # (rerun the model with $\alpha$ nudged slightly):
 
 # %%
@@ -171,10 +217,32 @@ print(f"estimate: alpha = {fit.x[0]:.5f} (true {ALPHA_TRUE}),  P = {fit.x[1]:.4f
 # ## A5. How sure are we? Two ways to get error bars
 # **Gauss-Newton (Laplace) approximation:** near the optimum the cost is quadratic, so
 # $\operatorname{Cov}(\hat\theta) \approx (J^\top J)^{-1}$ where $J$ is the Jacobian of the
-# (σ-scaled) residuals. One calibration gives the full covariance at no extra cost.
+# (σ-scaled) residuals and $\hat\theta$ is the estimate. The **covariance** matrix holds each
+# parameter's variance (error bar squared) on the diagonal and how their errors move together off
+# the diagonal. One calibration gives it at no extra cost.
+#
+# **A tiny example: a straight-line fit** $y = c_0 + c_1 t$ (Chapter 0) at $t = 1, 2, 3, 4$ with
+# $\sigma = 1$. The Jacobian has a column of ones (for $c_0$) and a column of $t$ (for $c_1$).
+# No data are needed: the error bars depend only on *where* we measure.
+
+# %%
+for ex_name, ex_tt in [("t = 1..4     ", np.array([1.0, 2, 3, 4])),
+                       ("t centred at 0", np.array([-1.5, -0.5, 0.5, 1.5]))]:
+    ex_Jl = np.column_stack([np.ones(4), ex_tt])
+    ex_C = np.linalg.inv(ex_Jl.T @ ex_Jl)
+    ex_sd = np.sqrt(np.diag(ex_C))
+    print(f"{ex_name}: J^T J = {(ex_Jl.T @ ex_Jl).tolist()},  sd(c0) = {ex_sd[0]:.2f}, "
+          f"sd(c1) = {ex_sd[1]:.2f},  corr = {ex_C[0, 1] / (ex_sd[0] * ex_sd[1]):+.2f}")
+
+# %% [markdown]
+# With all $t > 0$, a steeper slope can be offset by a lower intercept, so their errors are
+# correlated ($-0.91$). Measure symmetrically around $t = 0$ and the correlation disappears. The
+# $(\alpha, P)$ valley of A4 is the same effect: the sensor layout lets one parameter offset the
+# other.
 #
 # **Monte Carlo:** repeat the experiment with fresh noise many times and look at the spread of
-# estimates. Expensive, but assumption-free. They should agree.
+# estimates. Expensive, but assumption-free. The two should agree. The plot shows each method's
+# 2σ ellipse: the uncertainty region reaching two standard deviations along its long and short axes.
 
 # %%
 def gn_cov(fit):
@@ -208,9 +276,13 @@ ax.legend(fontsize=8)
 plt.show()
 
 # %% [markdown]
+# The fit gives $\alpha = 0.01201 \pm 0.00005$ and $P = 0.7004 \pm 0.0013$, with correlation
+# $+0.91$: the ellipse is long and tilted along the valley of A4.
+#
 # ## A6. Sensor placement decides what is identifiable
-# Same experiment, three sensor layouts. The ellipse area is the volume of uncertainty: smaller is
-# better, and its orientation shows *which combination* of parameters the layout cannot pin down.
+# A parameter is **identifiable** when the data pin it down. Same experiment, three sensor layouts.
+# The ellipse area is the volume of uncertainty: smaller is better, and its orientation shows
+# *which combination* of parameters the layout cannot pin down.
 # * **far side**: these sensors only see a diffused, delayed signal, so $\alpha$ is poorly determined
 # * **2 sensors near the heater**: a long thin ellipse, meaning $\alpha$ and $P$ trade off almost perfectly
 # * **spread**: sees both the peak and the tails, giving the smallest ellipse
@@ -291,7 +363,9 @@ plt.show()
 # # Part B · The Kalman filter: a twin that learns while it runs
 #
 # ## B1. The core idea with a single number
-# Forget fields for a moment. You want the temperature $u$ of one spot.
+# Forget fields for a moment. You want the temperature $u$ of one spot. (This is the inverse-variance
+# weighting of Chapter 0, written the Kalman way.) Here $P$ and $R$ are **variances**, so their
+# square roots are error bars.
 # * Your **model** forecasts $u^f = 20.0$°C, and you trust it to about $\pm\sqrt{P} = 1.0$°C.
 # * A **sensor** reads $y = 22.0$°C, with noise $\pm\sqrt{R} = 0.5$°C.
 #
@@ -306,7 +380,8 @@ plt.show()
 # * The new uncertainty $P^a$ is **smaller than both** $P$ and $R$. Combining information always
 #   helps.
 #
-# This is Bayes' rule for two Gaussians. In numbers:
+# This is Bayes' rule for two Gaussians. In numbers, and as curves (each bell curve shows one
+# estimate and its spread; the blue one is the combined result):
 
 # %%
 uf, Pf, y0, R0 = 20.0, 1.0**2, 22.0, 0.5**2
@@ -334,8 +409,8 @@ plt.show()
 #
 # ## B2. The same idea over time: forecast, then correct
 # A twin repeats two steps forever:
-# 1. **Forecast:** run the model one step. Uncertainty **grows**: $P \leftarrow a^2P + Q$, where
-#    $Q$ is the model error per step.
+# 1. **Forecast:** run the model one step, $u \leftarrow a\,u$. Uncertainty **grows**:
+#    $P \leftarrow a^2P + Q$, where $Q$ is the variance of the model error added per step.
 # 2. **Analysis:** a reading arrives, so blend it in as above. Uncertainty **shrinks**.
 #
 # Below, one temperature drifts slowly as a random walk (the model knows only "it stays about the
@@ -370,11 +445,11 @@ plt.show()
 print(f"RMSE: raw readings {np.sqrt(np.mean((y1-truth1)**2)):.3f}, filter {np.sqrt(np.mean((est-truth1)**2)):.3f}")
 
 # %% [markdown]
-# The filter's error is several times smaller than the raw readings', because it
+# The filter's RMSE is 0.073 against 0.283 for the raw readings, about 4 times smaller, because it
 # averages over time in an optimal way.
 #
 # ## B3. From one number to a whole field
-# Replace every scalar by its matrix version:
+# Replace every scalar by its matrix version ($^\top$ is the transpose, $^{-1}$ the inverse):
 #
 # | Scalar | Field (vector/matrix) | Meaning |
 # |---|---|---|
@@ -391,8 +466,29 @@ print(f"RMSE: raw readings {np.sqrt(np.mean((y1-truth1)**2)):.3f}, filter {np.sq
 #
 # The off-diagonal entries of $P$ do the work. They say "if the twin is too cold at the sensor,
 # it is probably too cold next to it as well". That's how one sensor corrects **the whole
-# neighbourhood**, including points with no sensor. The KF is *optimal* for linear models with
-# Gaussian noise, and the heat equation is linear.
+# neighbourhood**, including points with no sensor.
+#
+# **A tiny example: a 3-point rod, one sensor in the middle.** The forecast is 20 everywhere, each
+# point with variance 1. Neighbours are correlated 0.8 and the two ends 0.5. The sensor reads 22
+# with $R = 0.25$, exactly the numbers of B1:
+
+# %%
+ex_xf = np.array([20.0, 20.0, 20.0])
+ex_H = np.array([[0.0, 1.0, 0.0]])
+ex_R = np.array([[0.25]])
+for ex_name, ex_P in [("correlated P ", np.array([[1, .8, .5], [.8, 1, .8], [.5, .8, 1]])),
+                      ("diagonal P   ", np.eye(3))]:
+    ex_S = ex_H @ ex_P @ ex_H.T + ex_R                    # innovation variance, 1x1
+    ex_K = ex_P @ ex_H.T @ np.linalg.inv(ex_S)            # gain, one column
+    ex_xa = ex_xf + (ex_K @ (np.array([22.0]) - ex_H @ ex_xf))
+    ex_Pa = (np.eye(3) - ex_K @ ex_H) @ ex_P
+    print(f"{ex_name}: K = {ex_K.ravel()},  analysis = {ex_xa},  std = {np.sqrt(np.diag(ex_Pa)).round(2)}")
+
+# %% [markdown]
+# The middle point gets the B1 answer, 21.6 with std 0.45. With correlations, the unsensed ends
+# move too (to 21.28) and become more certain. With a diagonal $P$ they don't move at all: the
+# twin would learn nothing between sensors. The KF is *optimal* for linear models with Gaussian
+# noise, and the heat equation is linear.
 #
 # **The scenario.** The heater power $q(t)$ is unknown and changes over time (an operator turns a
 # knob). We estimate the full temperature field **and** $q(t)$ live from 5 thermometers, none of
@@ -431,7 +527,10 @@ xs = x[sens.idx]
 #
 # $$\begin{bmatrix}u\\q\end{bmatrix}_{k+1} = \underbrace{\begin{bmatrix}M & G b\\ 0 & 1\end{bmatrix}}_{M_{\text{aug}}}\begin{bmatrix}u\\q\end{bmatrix}_k + w_k,\qquad Q = \operatorname{diag}(\sigma_u^2 I,\ \sigma_q^2)$$
 #
-# The size of $\sigma_q$ encodes how fast we believe the knob can move. It is the main tuning knob.
+# Here $w_k$ is the model error, $\sigma_u$ its size per step at each rod point (unmodelled
+# disturbances) and $\sigma_q$ how much the heater power may change per step. $G b$ is how one
+# unit of heater power warms the rod in one step. The size of $\sigma_q$ encodes how fast we
+# believe the knob can move. It is the main tuning knob.
 
 # %%
 M, G = rod.transition_matrices()
@@ -550,10 +649,24 @@ plt.show()
 
 # %% [markdown]
 # ## B10. Is the filter honest? Consistency check
-# If the model and noise assumptions are right, the **normalised innovation squared**
-# $\mathrm{NIS}_k = d_k^\top S_k^{-1} d_k$ follows a $\chi^2_m$ distribution ($m=5$ sensors). Too
-# high means the filter is over-confident (Q too small); too low means it's too timid. This is also
-# the basis of **anomaly detection** in the capstone (Chapter 6).
+# The filter predicts not only the readings but also how far off they should be: the innovation
+# $d_k = \mathbf y_k - H\mathbf x^f_k$ should have covariance $S_k = HP^f_kH^\top + R$. The
+# **normalised innovation squared** $\mathrm{NIS}_k = d_k^\top S_k^{-1} d_k$ checks this. With one
+# sensor it is just $d^2/S$, the squared surprise in units of its expected size, so it averages 1.
+# With $m$ sensors it averages $m$:
+
+# %%
+ex_rng = np.random.default_rng(11)
+ex_S1 = 1.25                                               # predicted innovation variance
+for ex_name, ex_true_var in [("honest filter        ", ex_S1), ("over-confident (4x) ", 4 * ex_S1)]:
+    ex_d = ex_rng.normal(0, np.sqrt(ex_true_var), (10000, 5))   # 5 sensors, 10000 steps
+    ex_nis = (ex_d**2 / ex_S1).sum(1)
+    print(f"{ex_name}: mean NIS = {ex_nis.mean():.2f}   (5 sensors -> expect 5 if honest)")
+
+# %% [markdown]
+# If the assumptions are right, NIS follows a $\chi^2_m$ distribution ($m=5$ sensors), shown below
+# as a 95% band. Too high means the filter is over-confident ($Q$ too small); too low means it's
+# too timid. This is also the basis of **anomaly detection** in the capstone (Chapter 6).
 
 # %%
 lo, hi = chi2.ppf([0.025, 0.975], sens.m)
@@ -603,10 +716,14 @@ HTML(fig_anim.to_jshtml())
 # | main risk | stale when the asset changes | over-confidence if $Q$ is too small (watch NIS) |
 #
 # **Key ideas**
-# 1. Least squares = maximum likelihood with Gaussian noise.
-# 2. Correlated parameters form valleys in the loss; sensor placement decides what is identifiable.
-# 3. The Kalman gain is a precision-weighted average: $K = P/(P+R)$ in 1D.
-# 4. The covariance spreads a sensor's correction to unsensed points and to hidden inputs.
+# 1. Least squares = maximum likelihood with Gaussian noise. Gauss-Newton recovers $\alpha$ from a
+#    guess 50% off in about three iterations (0.011992 vs 0.012, $J \approx 598$ vs 600 expected).
+# 2. Correlated parameters form valleys in the loss ($\alpha$ and $P$: correlation $+0.91$);
+#    sensor placement decides what is identifiable.
+# 3. The Kalman gain is a precision-weighted average: $K = P/(P+R)$ in 1D. On a noisy random walk
+#    it cuts the RMSE from 0.283 (raw readings) to 0.073.
+# 4. The covariance spreads a sensor's correction to unsensed points and to hidden inputs: 5
+#    thermometers, none on the heater, recover the whole field and the heater power.
 # 5. NIS ≈ number of sensors means the filter is honest; persistent large NIS means something is
 #    wrong. That is an **alarm**.
 #

@@ -2,13 +2,20 @@
 # # Chapter 3 · Going 2D: transport fields and the ensemble Kalman filter
 # 2D
 #
-# The 1D rod taught the method. Now the asset is a **stirred water tank** (or a ventilated room)
-# with a contaminant concentration $c(x, y, t)$. Two new difficulties appear:
+# **In plain words.** A tank of water is stirred, and some dirt gets into it. The water carries
+# the dirt around in swirls while it slowly spreads out. We have a few probes in the tank and want
+# a live map of the dirt everywhere, plus the tank's own physics (how fast dirt spreads, how hard
+# the pump stirs). The trick of this chapter is to run a crowd of slightly different simulations
+# and let the probe readings tell us which ones to believe.
+#
+# The asset is now a **stirred water tank** (or a ventilated room) with a contaminant
+# concentration $c(x, y, t)$ (amount of contaminant per unit area at position $(x, y)$ and time $t$).
+# Two new difficulties appear:
 # 1. **Transport.** The fluid *carries* the contaminant. Fields develop swirls, filaments and
-#    sharp fronts, which are much harder to model and to sense than the smooth bumps of a rod.
+#    sharp fronts. These are much harder to model and to sense than the smooth bumps of a rod.
 # 2. **Size.** A 48×48 field has 2,304 numbers. The Kalman covariance $P$ would have 5.3 million
-#    entries and be far too expensive to propagate. And the unknown physics parameters enter the
-#    model nonlinearly.
+#    entries, far too many to propagate. And the unknown physics parameters enter the model
+#    nonlinearly.
 #
 # | Part | Topic |
 # |---|---|
@@ -38,17 +45,40 @@ viz.set_style()
 # Read it term by term:
 # * $\partial c/\partial t$: how fast the concentration changes at a fixed point
 # * $a\,\mathbf v\cdot\nabla c$: the flow brings in water from upstream. If upstream is dirtier, the
-#   point gets dirtier. $a$ is the pump strength and $\mathbf v$ the flow pattern.
-# * $\kappa\nabla^2 c = \kappa(c_{xx} + c_{yy})$: diffusion, the 2D version of Chapter 1's curvature term
-# * $\lambda c$: removal, for example by a treatment filter or a chemical reaction
+#   point gets dirtier. $a$ is the pump strength, $\mathbf v$ the flow pattern (a velocity arrow
+#   at every point), and $\nabla c$ the gradient (the slope of $c$ in $x$ and in $y$).
+# * $\kappa\nabla^2 c = \kappa(c_{xx} + c_{yy})$: diffusion with diffusivity $\kappa$, the 2D
+#   version of Chapter 1's curvature term
+# * $\lambda c$: removal at rate $\lambda$, for example by a treatment filter or a chemical reaction
 # * $s$: sources, such as an inlet or a leak
 #
 # ## A1. From 1D to 2D: the grid, flattening, and the 5-point Laplacian
-# The field lives on an $n\times n$ grid of cells. For linear algebra we **flatten** it into one
-# long state vector, row by row: cell $(i_y, i_x)$ becomes entry $k = i_y\,n + i_x$. In 2D the
-# Laplacian couples each cell to its **four** neighbours:
+# The field lives on an $n\times n$ grid of cells. Linear algebra (the operator $H$, the Kalman
+# update) needs one long **state vector**, so we **flatten** the grid row by row: cell
+# $(i_y, i_x)$ becomes entry $k = i_y\,n + i_x$.
+#
+# The Laplacian $\nabla^2 c$ measures how much a cell sticks out above its surroundings. In 2D
+# it couples each cell P to its **four** neighbours, east, west, north and south:
 #
 # $$\nabla^2 c \approx \frac{c_{E} + c_{W} + c_{N} + c_{S} - 4c_{P}}{\Delta x^2}$$
+#
+# A 3×3 patch by hand first: a peak of 4 in the middle, 1 on each side, 0 in the corners, with
+# $\Delta x = 1$.
+
+# %%
+ex_patch = np.array([[0., 1., 0.],
+                     [1., 4., 1.],
+                     [0., 1., 0.]])
+print("flattened row by row:", ex_patch.ravel())
+print("centre cell (iy, ix) = (1, 1) -> k = 1*3 + 1 =", 1 * 3 + 1, "-> value", ex_patch.ravel()[4])
+ex_lap = ex_patch[0, 1] + ex_patch[2, 1] + ex_patch[1, 0] + ex_patch[1, 2] - 4 * ex_patch[1, 1]
+print("Laplacian at the centre: (1 + 1 + 1 + 1 - 4*4) / 1^2 =", ex_lap)
+
+# %% [markdown]
+# The Laplacian is $-12$: the centre is well above its neighbours' average. With
+# $\partial c/\partial t = \kappa\nabla^2 c$ the peak goes down and the neighbours come up. That is
+# diffusion. The cell below does the same on a 4×4 grid, then checks the stencil on a smooth
+# field whose exact Laplacian is known.
 
 # %%
 n_demo = 4
@@ -72,11 +102,27 @@ for n_ in [16, 32, 64]:
 # behaviour as in 1D, now in two directions.
 #
 # ## A2. Advection: being carried by the flow
-# Take pure advection in 1D, $c_t + U c_x = 0$. The exact solution just **slides** the profile at
-# speed $U$ without changing its shape. Numerically there's a catch: a cell should take its new value
-# from **upstream**, where the fluid comes from. This is the **upwind** rule. It is stable, but it
-# **smears** sharp features a little. That artificial smearing is called *numerical diffusion*, and
-# A7 measures it in 2D.
+# Take pure advection in 1D, $c_t + U c_x = 0$, with flow speed $U$. The exact solution just
+# **slides** the profile at speed $U$ without changing its shape. Numerically there is a catch: a
+# cell should take its new value from **upstream**, where the fluid comes from. This is the
+# **upwind** rule:
+#
+# $$c_j^{\text{new}} = c_j - \frac{U\Delta t}{\Delta x}\,(c_j - c_{j-1})$$
+#
+# $U\Delta t/\Delta x$ is the **Courant number**: the fraction of a cell the fluid crosses in one
+# step. Seven cells, all the contaminant in the third one, flow to the right, Courant number 0.5:
+
+# %%
+ex_row = np.array([0., 0., 1., 0., 0., 0., 0.])
+for ex_step in range(1, 4):
+    ex_row = ex_row - 0.5 * (ex_row - np.roll(ex_row, 1))
+    print(f"after step {ex_step}: {ex_row}   total = {ex_row.sum():.2f}")
+
+# %% [markdown]
+# After one step the exact answer is "half a cell to the right". A grid cannot hold half a cell,
+# so upwind puts half the mass in each of two cells: the blob has moved *and* spread. Total mass
+# stays 1. This artificial smearing is called **numerical diffusion**. On a smooth blob and 200
+# cells it is mild, as the next plot shows; A7 measures it in 2D.
 
 # %%
 nx1 = 200; xg1 = (np.arange(nx1) + 0.5) / nx1; h1 = 1 / nx1
@@ -106,9 +152,19 @@ plt.show()
 
 # %% [markdown]
 # ## A3. The stirring flow
-# A **cellular flow** from the stream function $\psi = \sin(\pi x)\sin(\pi y)$, with velocity
-# $(u, v) = (\partial_y\psi, -\partial_x\psi)$. It is divergence-free (incompressible) and has zero
-# normal velocity at the walls.
+# A **cellular flow**: one big vortex filling the tank. It comes from the stream function
+# $\psi = \sin(\pi x)\sin(\pi y)$, with velocity $(u, v) = (\partial_y\psi, -\partial_x\psi)$.
+# It is divergence-free (no water is created or destroyed anywhere) and no water flows through
+# the walls.
+#
+# Which wins, the flow or diffusion? The **Péclet number** compares them:
+#
+# $$\text{Pe} = \frac{U L}{\kappa} = \frac{\text{time for diffusion to cross } L\ (L^2/\kappa)}{\text{time for the flow to cross } L\ (L/U)}$$
+#
+# with $U$ a typical speed and $L$ the tank size. Here $U \approx 0.063$, $L = 1$ and
+# $\kappa = 10^{-3}$, so Pe ≈ 63: the flow crosses the tank about 63 times faster than diffusion
+# does. The plot shows the speed (colour) and the streamlines (arrows): fastest near the walls,
+# still in the centre.
 
 # %%
 tank = AdvDiff2D(n=96, kappa=1e-3, flow_amplitude=0.02)
@@ -124,6 +180,8 @@ plt.show()
 
 # %% [markdown]
 # ## A4. Diffusion vs. advection: the same blob, three Péclet numbers
+# One blob, three tanks. Each row is one tank, each column one time. Top row: no stirring, the
+# blob only spreads. Bottom row: strong stirring and little diffusion.
 
 # %%
 c0 = gaussian_blob(X, Y, 0.3, 0.5, width=0.06)
@@ -237,29 +295,68 @@ plt.show()
 # # Part B · The ensemble Kalman filter
 #
 # ## B0. The idea: let a crowd of simulations estimate the uncertainty
-# The Kalman filter needs the covariance $P$. Instead of computing it with matrix algebra, the
-# **EnKF** runs $N \approx 40$ copies of the model (the **ensemble**). Each member has slightly
+# The Kalman filter needs the covariance $P$ (how uncertain each value is, and how errors at two
+# places move together). Instead of computing it with matrix algebra, the **EnKF** runs
+# $N \approx 40$ copies of the model, the **ensemble**. Each copy (a **member**) has slightly
 # different initial conditions and parameters, all plausible given what we know. Then:
-# * the **mean** of the ensemble is the twin's best estimate
-# * the **spread** of the ensemble is its uncertainty
-# * covariances come straight from the sample: $P \approx \frac{1}{N-1}\sum_i (x_i - \bar x)(x_i - \bar x)^\top$
+# * the **mean** of the members is the twin's best estimate
+# * the **spread** (standard deviation) of the members is its uncertainty
+# * covariances are just sample covariances of the members
+#
+# **How does it learn a parameter it never measures?** Through correlation. Suppose members with a
+# larger diffusivity $\kappa$ predict lower peak readings. When the sensor reads low, the update
+# pushes every member's $\kappa$ **up**. No gradients and no adjoint code are needed, only the
+# ensemble statistics.
+#
+# **Five members by hand.** Each member has its own $\kappa$ (in units of $10^{-3}$) and predicts a
+# probe reading. The sensor then reads 0.27, with noise σ = 0.02. This is the one-number Kalman
+# update of Chapter 0, with the variances and the covariance taken from the five members.
+
+# %%
+ex_k = np.array([1.0, 1.5, 2.0, 2.5, 3.0])         # each member's kappa (x1e-3)
+ex_pred = np.array([0.45, 0.36, 0.29, 0.25, 0.22])  # the reading each member predicts
+ex_yobs, ex_sig = 0.27, 0.02
+
+ex_dk, ex_dp = ex_k - ex_k.mean(), ex_pred - ex_pred.mean()   # deviations from the ensemble mean
+ex_cov = (ex_dk * ex_dp).sum() / (5 - 1)                     # cov(kappa, reading)
+ex_var = (ex_dp ** 2).sum() / (5 - 1)                         # var(reading)
+ex_gain = ex_cov / (ex_var + ex_sig ** 2)                     # Kalman gain for kappa
+print(f"mean kappa {ex_k.mean():.2f}, mean predicted reading {ex_pred.mean():.3f}")
+print(f"cov(kappa, reading) = {ex_cov:.4f}   var(reading) = {ex_var:.4f}   gain = {ex_gain:.2f}")
+for ex_i in range(5):
+    ex_new = ex_k[ex_i] + ex_gain * (ex_yobs - ex_pred[ex_i])
+    print(f"member {ex_i+1}: predicts {ex_pred[ex_i]:.2f}, kappa {ex_k[ex_i]:.2f} -> {ex_new:.2f}")
+
+# %% [markdown]
+# The covariance is negative (higher $\kappa$, lower reading), so the gain is negative. Member 1
+# predicted 0.45, far above the reading 0.27, and its $\kappa$ goes up. Members 4 and 5 predicted
+# below 0.27 and their $\kappa$ goes down. Before the update the members spanned 1.0 to 3.0; after
+# it they span about 2.2 to 2.6, around the $\kappa$ whose prediction matches the reading. The
+# real filter does the same for 2,304 field values and 2 parameters at once.
+#
+# The general recipe, for member $i = 1\dots N$ with state vector $x_i$ and ensemble mean $\bar x$:
+#
+# $$P^f \approx \frac{1}{N-1}\sum_i (x_i - \bar x)(x_i - \bar x)^\top$$
 #
 # Each step has two parts:
-# 1. **Forecast:** run every member through the full *nonlinear* model, each with its own parameters.
-# 2. **Analysis:** apply the Kalman update to every member, using a slightly perturbed copy of the
-#    data $y + \epsilon_i$ so that the spread stays statistically correct.
+# 1. **Forecast:** run every member through the full *nonlinear* model, each with its own
+#    parameters. The result is $x_i^f$ ($f$ for forecast).
+# 2. **Analysis:** apply the Kalman update to every member. The result is $x_i^a$ ($a$ for analysis):
 #
 # $$x_i^a = x_i^f + K\,(y + \epsilon_i - Hx_i^f),\qquad K = P^fH^\top(HP^fH^\top + R)^{-1}$$
 #
-# **How does it learn a parameter it never measures?** Through correlation. Suppose members with a
-# larger diffusivity $\kappa$ predict lower peak readings. Then when the sensor reads low, the
-# update pushes every member's $\kappa$ **up**. No gradients and no adjoint code are needed: just the
-# ensemble statistics.
+# Here $y$ are the sensor readings, $H$ picks the sensor cells out of the state, $R$ is the sensor
+# noise covariance and $K$ is the gain. Each member sees its own noisy copy of the data,
+# $y + \epsilon_i$, with $\epsilon_i$ drawn with the sensor noise σ. Without it the members would
+# agree too much after the update and the spread would be too small. (The hand example above
+# skipped $\epsilon_i$ to keep the numbers simple.)
 #
 # ## B1. A toy you can see: learning one hidden parameter from one reading
-# A blob of contaminant diffuses for a while. The peak a probe sees falls as
-# $1/(1 + 4\kappa t/w^2)$. We don't know $\kappa$; the prior says somewhere around $1.5\times10^{-3}$
-# ± 40%. One reading arrives.
+# The same update with 60 members and a real model. A blob of contaminant of width $w$ diffuses for
+# a time $t$. The peak a probe sees falls as $1/(1 + 4\kappa t/w^2)$. We don't know $\kappa$; the
+# **prior** (what we believe before the reading) says around $1.5\times10^{-3}$ ± 40%. One reading
+# arrives. Left plot: each dot is a member, its $\kappa$ against the reading it predicts. Right
+# plot: the members' $\kappa$ values before (grey) and after (blue) the update.
 
 # %%
 rng = np.random.default_rng(5)
@@ -298,14 +395,13 @@ print(f"after   kappa = {kap_a.mean()*1e3:.2f} ± {kap_a.std()*1e3:.2f}   true {
 print(f"correlation(kappa, predicted reading) = {np.corrcoef(kap, pred)[0,1]:+.2f}")
 
 # %% [markdown]
-# The correlation is strongly negative (more diffusion means a lower peak), so a reading
-# that is low pushes $\kappa$ up. The posterior is much narrower and close to the truth. The full
-# 2D twin below does exactly this, with 2,304 field values and 2 parameters at once.
+# The correlation is −0.95 (more diffusion means a lower peak), so a low reading pushes $\kappa$
+# up. The **posterior** (the belief after the reading) is $2.30 \pm 0.24$ against a true 2.20,
+# from a prior of $1.50 \pm 0.62$ (units of $10^{-3}$).
 #
 # ## B2 onward: the 2D twin
-# **Expert topics ahead:** joint state-parameter estimation, covariance **inflation**,
-# **localization** (Gaspari-Cohn) against spurious long-range correlations, and the spread-skill
-# check.
+# Ahead: joint state-parameter estimation, covariance **inflation**, **localization**
+# (Gaspari-Cohn) against spurious long-range correlations, and the spread-skill check.
 
 # %%
 rng = np.random.default_rng(11)
@@ -314,9 +410,13 @@ rng = np.random.default_rng(11)
 # ## B2. Reality and the twin's prior beliefs
 # * **Reality:** $\kappa^\star = 1.5\times10^{-3}$, $a^\star = 0.025$, an unknown initial contamination
 #   (random blobs), a known continuous inlet at $(0.2, 0.25)$ and a known removal rate $\lambda=0.03$.
-# * **Twin prior:** $\kappa\sim\text{LogNormal}(\log 6\times10^{-4},\,0.6)$, $a\sim\mathcal N(0.015, 0.007^2)$,
-#   and initial fields drawn from the same kind of random-blob distribution, but not the true one.
+# * **Twin prior:** $\kappa\sim\text{LogNormal}(\log 6\times10^{-4},\,0.6)$ (its log is Gaussian,
+#   centred on $6\times10^{-4}$, 2.5× too small), $a\sim\mathcal N(0.015, 0.007^2)$ (Gaussian, mean
+#   0.015, std 0.007, also too small), and initial fields drawn from the same kind of random-blob
+#   distribution, but not the true one.
 # * **Sensors:** a 6×6 grid of probes, noise σ = 0.005, read once per time unit.
+#
+# The panels show reality at four times; the dots are the 36 probes.
 
 # %%
 N_GRID, T_END, T_OBS = 48, 40.0, 1.0
@@ -353,9 +453,32 @@ plt.show()
 
 # %% [markdown]
 # ## B3. The EnKF loop
-# The state vector of member $i$ is $[\,c_i\ (2304),\ \log\kappa_i,\ a_i\,]$. We estimate $\log\kappa$
-# rather than $\kappa$ because it is positive and spans orders of magnitude, which keeps the
-# Gaussian assumption reasonable.
+# The state vector of member $i$ is $[\,c_i\ (2304),\ \log\kappa_i,\ a_i\,]$: the flattened field
+# with the two parameters appended (**joint state-parameter estimation**). We estimate $\log\kappa$
+# rather than $\kappa$ because $\kappa$ is positive and spans orders of magnitude; its log is closer
+# to Gaussian.
+#
+# Three things keep the spread from collapsing to zero, which would make the twin ignore its
+# sensors:
+# * **model noise:** a small smooth random field added to every member after each forecast
+# * **parameter jitter:** a tiny random kick to each member's $\log\kappa$ and $a$
+# * **inflation:** before each update, every member's distance from the mean is multiplied by
+#   1.04. The mean stays put; the spread grows by 4%.
+#
+# Inflation on five numbers:
+
+# %%
+ex_mem = np.array([1.90, 1.95, 2.00, 2.05, 2.10])
+ex_infl = ex_mem.mean() + 1.04 * (ex_mem - ex_mem.mean())
+print("before:", ex_mem, f"  mean {ex_mem.mean():.3f}  std {ex_mem.std(ddof=1):.4f}")
+print("after: ", ex_infl.round(3), f"  mean {ex_infl.mean():.3f}  std {ex_infl.std(ddof=1):.4f}")
+
+# %% [markdown]
+# Why bother? Each update shrinks the spread, and a small ensemble shrinks it a bit too much
+# (sampling error). Repeated 40 times, a 4% loss per cycle compounds to a factor of about 5.
+# Inflation puts it back. The code below defines the ensemble (`init_ensemble`), the forecast
+# step (`forecast`) and the whole twin (`run`), then runs three versions: no data, data with the
+# parameters frozen at the wrong prior values, and data with the parameters learned.
 
 # %%
 def init_ensemble(N, rng):
@@ -416,8 +539,9 @@ best = runs["EnKF, joint state + parameters"]
 
 # %% [markdown]
 # ## B4. Truth vs. twin: mean, error, and uncertainty maps
-# Colour scales differ per column: watch the colour-bar ranges of the error and std rows shrink as
-# the twin converges.
+# Rows: reality, the twin's estimate (the ensemble mean), their difference, and the twin's own
+# uncertainty (the ensemble std). Columns: four times. Colour scales differ per column: watch the
+# colour-bar ranges of the error and std rows shrink as the twin converges.
 
 # %%
 show = [1, 5, 15, 40]
@@ -439,8 +563,9 @@ plt.show()
 
 # %% [markdown]
 # ## B5. Error over time, and does the twin know how wrong it is?
-# A well-tuned ensemble has **spread ≈ RMSE** (dotted ≈ solid). Spread far below error means an
-# over-confident twin that will ignore its sensors (filter divergence).
+# RMSE (root mean square error) is the typical size of the twin's error over the whole field.
+# A well-tuned ensemble has **spread ≈ RMSE** (dotted ≈ solid): it knows how wrong it is. Spread
+# far below error means an over-confident twin that ignores its sensors (**filter divergence**).
 
 # %%
 fig, ax = plt.subplots(figsize=(10, 3.8))
@@ -456,10 +581,12 @@ plt.show()
 # %% [markdown]
 # Look at the orange run: its spread (≈0.002) is ~15× smaller than its actual error (≈0.03). With
 # the wrong physics frozen in, the ensemble is **over-confident**: it trusts its wrong model and
-# under-weights the sensors. Spread ≪ error is the classic symptom of model error, and a cue that
-# the twin needs to learn parameters (or needs more model noise).
+# under-weights the sensors. Spread ≪ error is the classic symptom of model error. It says the
+# twin needs to learn parameters (or needs more model noise).
 #
 # ## B6. The twin learns κ and the pump strength
+# Each thin line is one member's parameter value over time; the thick line is their mean and the
+# dashed line the truth. Both parameters start well below the truth.
 
 # %%
 fig, axes = plt.subplots(1, 2, figsize=(12, 3.8), constrained_layout=True)
@@ -479,14 +606,41 @@ print(f"kappa: {np.exp(best['logk'][-1]).mean():.2e} (true {KAPPA_TRUE:.1e})   "
 
 # %% [markdown]
 # ## B7. Localization: why a 40-member ensemble needs help
-# With $N=40$ samples, the estimated correlation between two distant points is pure sampling noise of
-# size $\sim 1/\sqrt{N}\approx0.16$. Those **spurious correlations** let a sensor in one corner
-# "correct" the opposite corner. **Localization** multiplies the covariance by a taper
-# $\rho(d)$ (Gaspari-Cohn) that goes to zero beyond a cut-off distance.
+# Two cells at opposite corners of the tank have nothing to do with each other: their true
+# correlation is zero. But a correlation estimated from $N$ members is never exactly zero. It is
+# sampling noise of size about $1/\sqrt{N}$, the same $1/\sqrt{N}$ as for averages in Chapter 0.
+# Here are 2,000 pairs of unrelated numbers, each pair sampled $N$ times:
+
+# %%
+ex_rng = np.random.default_rng(7)
+for ex_N in [5, 15, 40, 400]:
+    ex_corr = [np.corrcoef(ex_rng.standard_normal((2, ex_N)))[0, 1] for _ in range(2000)]
+    print(f"N = {ex_N:3d}: typical size of a fake correlation = {np.std(ex_corr):.2f}"
+          f"   (1/sqrt(N) = {1/np.sqrt(ex_N):.2f})")
+
+# %% [markdown]
+# With $N=40$, fake correlations of ±0.16 are normal. These **spurious correlations** let a sensor
+# in one corner "correct" the opposite corner. **Localization** multiplies each covariance by a
+# taper $\rho(d)$ that depends on the distance $d$ from the sensor: 1 at the sensor, falling
+# smoothly to 0. We use the Gaspari-Cohn taper; with radius 0.2 it is exactly 0 beyond $d = 0.4$.
+# On five cells at growing distance from one sensor, with made-up raw gains:
+
+# %%
+ex_d = np.array([0.0, 0.1, 0.2, 0.3, 0.5])           # distance from the sensor
+ex_raw = np.array([0.90, 0.55, 0.20, -0.15, 0.12])   # raw ensemble gains; the last two are noise
+ex_rho = gaspari_cohn(ex_d / 0.2)
+print("taper rho(d):   ", ex_rho.round(2))
+print("localized gain: ", (ex_raw * ex_rho).round(3))
+
+# %% [markdown]
+# At the sensor the gain is kept in full, at $d = 0.1$ about two thirds of it. The fake gain at
+# $d = 0.3$ keeps only 2% of its size, and the one at $d = 0.5$ is removed entirely.
 #
-# Below: the Kalman gain for one sensor, i.e. how much an innovation at that sensor moves each grid
-# cell, with and without localization (small ensemble, $N=15$). Then we run a full
-# twin with only $N=8$ members, with and without localization.
+# Below, the same on the real twin: the Kalman gain for one sensor (how much a surprise at that
+# sensor moves each grid cell), with and without localization, for a small ensemble ($N=15$). The
+# star marks the sensor. Without localization, large patches far from the star get gains of
+# either sign; with it, only the neighbourhood moves. Then we run a full twin with only $N=8$ members,
+# with and without localization.
 
 # %%
 r_ = np.random.default_rng(5)
@@ -527,6 +681,9 @@ plt.show()
 print(f"{time.time() - t0:.0f}s")
 
 # %% [markdown]
+# With 8 members and no localization the time-mean RMSE is 0.0123. Localization cuts it to 0.0052,
+# about halfway (on the log scale) to the 40-member reference (0.0024).
+#
 # ## B8. Watch the twin converge
 
 # %%
@@ -539,14 +696,17 @@ HTML(anim.to_jshtml())
 # %% [markdown]
 # ---
 # # Summary
-# * 2D transport = advection + diffusion + decay + sources. The **Péclet number** sets the structure.
-# * Finite volumes conserve mass exactly, but upwinding adds numerical diffusion.
-# * The **EnKF** swaps the covariance matrix for an ensemble of nonlinear model runs. It scales to
-#   large fields and learns parameters through ensemble correlations.
+# * 2D transport = advection + diffusion + decay + sources. The **Péclet number** $UL/\kappa$ says
+#   which wins (≈63 for the tank).
+# * Finite volumes conserve mass to machine precision, but upwinding adds numerical diffusion.
+# * The **EnKF** swaps the covariance matrix for an ensemble of nonlinear model runs and learns
+#   parameters through ensemble correlations. With 40 members it recovered
+#   $\kappa = 1.50\times10^{-3}$ (true $1.5\times10^{-3}$) and $a = 0.0257$ (true 0.025) from a prior
+#   2.5× off.
 # * **Inflation** stops the ensemble collapsing; **localization** removes the false long-range
-#   correlations that a small ensemble produces.
+#   correlations of a small ensemble (8 members: time-mean RMSE 0.0123 → 0.0052).
 # * Always check spread vs error: a twin whose spread is much smaller than its real error is
-#   over-confident.
+#   over-confident (the frozen-parameter run: spread ≈ 0.002, error ≈ 0.03).
 #
 # **Next: Chapter 4.** The EnKF needs dozens of full model runs every step. Reduced-order models
 # make the physics up to 100× faster, enough to run the twin in real time.

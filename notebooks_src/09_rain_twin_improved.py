@@ -1,14 +1,20 @@
 # %% [markdown]
 # # Chapter 9 · Project: fixing the rain twin (OpenMRG, Gothenburg)
-# 2D · about 15 min to run (mostly the 500 m grid) · *Rain twin, part 3*
+# 2D · about 45 min to run (mostly the 500 m grid) · *Rain twin, part 3*
 #
-# Chapter 8 ended with two losses. At the 10 held-out gauges, plain IDW of the links made a better
-# map of the rain *now* than the twin did (correlation 0.69 against 0.59). And for forecasts of
-# the links, the twin only tied persistence on average, because on 25 July persistence stayed
-# excellent for a full hour.
+# **In plain words.** In Chapter 8 the twin lost to simpler methods twice. This chapter finds the
+# cause: some links read a little too high or too low for hours at a time, and a smooth rain map
+# cannot follow them. The fix is to deal with each link's habit at that link, and to keep it out of
+# the rain map itself. With that change the twin wins both contests it lost.
 #
-# This chapter works out why, and tries five fixes. Two of them work; three do not, and we keep
-# those in because a failed fix tells you what the problem is *not*.
+# Chapter 8 ended with two losses. At the 10 held-out gauges (never given to the twin, only used
+# for scoring), plain IDW of the links made a better map of the rain *now* than the twin did
+# (correlation 0.69 against 0.59). And for forecasts of the links (CMLs, the phone-network
+# microwave links), the twin only tied persistence (each link keeps its current value) on average,
+# because on 25 July persistence stayed excellent for a full hour.
+#
+# This chapter works out why, and tries six fixes: four that do not help and two that do. We keep
+# the failures in, because a failed fix tells you what the problem is *not*.
 #
 # **Rules, so that the scores stay honest**
 # * The gauges are never assimilated and nothing is tuned on them. They only score.
@@ -19,7 +25,7 @@
 # | Section | Question |
 # |---|---|
 # | 1 | Where does the twin's error come from? |
-# | 2 | Fixes that do not help: finer grid, radar as a sensor, learned growth, link offsets in the state |
+# | 2 | Fixes that do not help: finer grid (1 km, 500 m), radar as a sensor, learned growth, link offsets in the state |
 # | 3 | Fix for the map: twin plus a local correction at the links |
 # | 4 | Fix for the forecast: carry each link's miss forward, with a fade time the twin picks itself |
 
@@ -46,7 +52,8 @@ print("gauge half B:", d.gauges["id"][GB])
 # One function runs a storm with any of the options this chapter tests. It records, every
 # 5 minutes:
 # * the twin mean, the hybrid map (section 3) and line IDW, read at the gauges;
-# * the twin's **miss** at every link, `y − H·mean`: what the map fails to explain;
+# * the twin's **miss** at every link, `y − H·mean`: the link's reading minus what the twin's map
+#   says the link should read, i.e. what the map fails to explain;
 # * every 15 minutes, a 1-hour forecast of the links: the pure twin, and the blend from
 #   section 4.
 
@@ -127,7 +134,25 @@ for ev, r in base.items():
 #
 # ## 1. Where the error comes from
 # If the miss `y − H·mean` were random noise, it would change from one 5-minute step to the next.
-# Here is how long it lasts: the correlation of each link's miss with its own miss some minutes later.
+# If it is a habit of the link (a *quirk*: it reads a bit high, say, all morning), it stays. We can
+# tell the two apart by correlating each link's miss with its own miss some minutes later (an
+# *autocorrelation*). A toy with 50 links over 3 hours: misses that are pure noise, and the same
+# noise plus a fixed offset per link.
+
+# %%
+ex_rng = np.random.default_rng(9)
+ex_n, ex_T = 50, 36                                    # 50 links, 3 hours of 5-minute steps
+ex_noise = 0.3 * ex_rng.standard_normal((ex_T, ex_n))  # misses that are pure noise [mm/h]
+ex_quirk = 0.8 * ex_rng.standard_normal(ex_n) + ex_noise   # plus a fixed offset per link
+ex_lagcorr = lambda M, l: np.corrcoef(M[: len(M) - l].ravel(), M[l:].ravel())[0, 1]
+for ex_l in (0, 1, 6, 12):
+    print(f"lag {ex_l * 5:3d} min: noise only {ex_lagcorr(ex_noise, ex_l):5.2f}   "
+          f"noise + offset {ex_lagcorr(ex_quirk, ex_l):5.2f}")
+
+# %% [markdown]
+# Noise forgets itself after one step; a quirk keeps the correlation high at every lag. Now the
+# same measure on the real misses (left), and the six links with the largest miss on 25 July
+# (right).
 
 # %%
 lags = np.arange(0, 13)
@@ -153,11 +178,15 @@ viz.save(fig, "09_miss_memory.png")
 plt.show()
 
 # %% [markdown]
-# The miss has a long memory, longest on 25 July. Individual links sit above or below the map for
-# hours. Some of that is rain the map smoothed away. Much of it, in light steady rain, is the link
-# itself: wet antennas, a baseline set a bit off, a path through a heavier shower than its
-# neighbours. Persistence keeps every link's quirk; the map cannot, because two links 500 m apart
-# that disagree by 1 mm/h cannot both be fitted by a smooth field.
+# The miss has a long memory, longest on 25 July: it looks like the quirk in the toy, not like
+# noise. Individual links sit above or below the map for hours. Some of that is rain the map
+# smoothed away. Much of it, in light steady rain, is the link itself:
+# * wet antennas (a film of water on the antenna adds signal loss that is not rain on the path);
+# * a baseline set a bit off (the dry-weather signal level that rain loss is measured against);
+# * a path through a heavier shower than its neighbours.
+#
+# Persistence keeps every link's quirk. The map cannot, because two links 500 m apart that
+# disagree by 1 mm/h cannot both be fitted by a smooth field.
 #
 # So the question for every fix below is: does it help the twin explain a quirk that stays with
 # one link?
@@ -165,6 +194,10 @@ plt.show()
 # ## 2. Four fixes that do not help
 # **(a) A finer grid.** Many links are shorter than a 2 km cell. Perhaps they fight over a cell.
 # Try 1 km and 500 m cells over the same area.
+#
+# The cell below also runs (b)–(d), explained after the table. Columns: `gauges` is the map's
+# correlation at the gauges, `fit` its correlation with the links it assimilates, and `15 min` /
+# `30 min` the correlation of the link forecasts with what the links read later.
 
 # %%
 def summary(runs):
@@ -203,11 +236,38 @@ print("learned radar bias at the end of each storm (radar / twin):",
 # * **Radar as a sensor** (every other 2 km cell, error 1 mm/h + 50 %, with a learned
 #   multiplicative bias) is neutral: no score moves by more than 0.01. With errors that large the
 #   radar adds little, and Chapter 8 showed it agrees poorly with the links anyway.
-# * **Learned growth** makes the forecast worse. The filter pushes the growth rate positive in every
+# * **Learned growth** (one rate in the state, for the whole domain, that lets rain strengthen or
+#   weaken over time) makes the forecast worse. The filter pushes the growth rate positive in every
 #   storm (printed above), because a positive rate is the cheapest way to raise the field where links read more
 #   than the map. A one-number growth rate for the whole domain is the wrong model.
 # * **Link offsets in the state** (each link gets an offset, nudged 5 % of the way toward its
-#   miss every step) is the interesting failure. Look at it per storm:
+#   miss every step) is the interesting failure. Before the per-storm numbers, a toy of that rule
+#   on one link. In the first case the link has a real quirk (+1 mm/h, all the time). In the
+#   second, a shower the map placed wrongly sits on the link for 30 minutes and then moves on.
+
+# %%
+ex_steps = np.arange(48)                                        # 4 hours of 5-minute steps
+ex_cases = {"quirk: link reads +1 mm/h, always": np.ones(48),
+            "shower: +2 mm/h for 30 min, then gone": np.where((ex_steps >= 6) & (ex_steps < 12), 2.0, 0.0)}
+ex_fig, ex_axs = plt.subplots(1, 2, figsize=(12, 3), constrained_layout=True, sharey=True)
+for ex_ax, (ex_name, ex_extra) in zip(ex_axs, ex_cases.items()):
+    ex_off, ex_hist = 0.0, []
+    for ex_e in ex_extra:                  # each step: the offset moves 5 % of the way to the miss
+        ex_off += 0.05 * (ex_e - ex_off)
+        ex_hist.append(ex_off)
+    ex_ax.step(ex_steps * 5 / 60, ex_extra, where="post", color=viz.INK, label="what the link reads above the map")
+    ex_ax.plot(ex_steps * 5 / 60, ex_hist, color=viz.TWIN, lw=2, label="learned offset")
+    ex_ax.set(xlabel="hours", title=ex_name)
+    print(f"{ex_name}: offset after 30 min {ex_hist[11]:.2f}, after 4 h {ex_hist[-1]:.2f} mm/h")
+ex_axs[0].set_ylabel("mm/h")
+ex_axs[0].legend(fontsize=8)
+plt.show()
+
+# %% [markdown]
+# The quirk is learned slowly but well (0.91 of 1 mm/h after 4 hours). The shower is the problem:
+# within its 30 minutes the offset has taken up 0.53 mm/h of rain that was real, and then it
+# fades only slowly. An offset cannot tell a quirk from rain that happens to sit on the link.
+# Now the real storms:
 
 # %%
 off = variants["link offsets in the state"]
@@ -218,19 +278,23 @@ for ev in base:
           f"{nowcast(base[ev], 'persistence', 3):9.2f}")
 
 # %% [markdown]
-# On 25 July the offsets lift the 15-minute forecast from about 0.3 to about 0.8. So the diagnosis in
+# On 25 July the offsets lift the 15-minute forecast from 0.31 to 0.84. So the diagnosis in
 # section 1 was right: the quirks are there and they persist. But in the three moving storms both
-# the map and the forecast get worse. Moving rain sits over a link for a while; the offset soaks part of
-# it up, and that rain then disappears from the map.
+# the map and the forecast get worse, as in the shower toy. Moving rain sits over a link for a
+# while; the offset soaks part of it up, and that rain then disappears from the map.
 #
 # That suggests the fix: **keep the map clean, and use each link's quirk only where it matters,
 # which is at that link.**
 #
 # ## 3. The map: twin plus a local correction
-# The *now* map is the twin mean plus an IDW of the twin's miss at the links, spread no further
-# than 3 km from any link (`RainTwin.now_map`). Near a link it honours the link like IDW does.
-# Far from links it is the twin, with motion and memory behind it. The twin's state is not
-# changed, so nothing leaks into the forecast.
+# The *now* map, which we call the **hybrid**, is the twin mean plus an IDW of the twin's miss at
+# the links, spread no further than 3 km from any link (`RainTwin.now_map`).
+# * Near a link it honours the link, like IDW does.
+# * Far from links it is the twin, with motion and memory behind it.
+# * The twin's state is not changed, so nothing leaks into the forecast.
+#
+# The table scores the twin, the hybrid and IDW at all 10 gauges, then the hybrid and IDW on each
+# gauge half.
 
 # %%
 print(f"{'storm':12s} {'twin':>6s} {'hybrid':>7s} {'IDW':>6s}   {'half A: hybrid':>15s} {'IDW':>6s}   {'half B: hybrid':>15s} {'IDW':>6s}")
@@ -242,6 +306,10 @@ for ev, r in base.items():
     print(f"{ev:12s} {row[0]:6.2f} {row[1]:7.2f} {row[2]:6.2f}   {row[3]:15.2f} {row[4]:6.2f}   {row[5]:15.2f} {row[6]:6.2f}")
 tab = np.array(tab).mean(0)
 print(f"{'mean':12s} {tab[0]:6.2f} {tab[1]:7.2f} {tab[2]:6.2f}   {tab[3]:15.2f} {tab[4]:6.2f}   {tab[5]:15.2f} {tab[6]:6.2f}")
+
+# %% [markdown]
+# The maps show the heaviest 5 minutes of the convective 28 July storm. Compare the twin mean with
+# the hybrid near the links.
 
 # %%
 ev = "2015-07-28"
@@ -264,10 +332,11 @@ viz.save(fig, "09_hybrid_maps.png")
 plt.show()
 
 # %% [markdown]
-# The hybrid is ahead of IDW in every storm and on both gauge halves on average (0.74 vs 0.73 on A,
-# 0.66 vs 0.63 on B). On single storm halves it sometimes ties or trails by 0.01, so call it a small
-# but consistent edge. The big change is against the twin alone, on 28 July: 0.40 becomes 0.73. The twin's smooth field
-# missed the small heavy cells; the local correction puts them back where links saw them.
+# The hybrid is ahead of IDW in every storm (mean 0.70 vs 0.69) and on both gauge halves on average
+# (0.74 vs 0.73 on A, 0.66 vs 0.63 on B). On single storm halves it sometimes ties or trails by
+# 0.01, so call it a small but consistent edge. The big change is against the twin alone, on
+# 28 July: 0.40 becomes 0.73. The twin's smooth field missed the small heavy cells; the local
+# correction puts them back where links saw them.
 #
 # The margin over IDW is small. Inside a dense network IDW is already close to what the links
 # can tell you. What the hybrid adds is everything IDW does not have: a spread map, a motion
@@ -278,11 +347,32 @@ plt.show()
 #
 # $$\hat y_i(t+h) = (H\,\bar R_{t+h})_i + e^{-h/\tau}\,\big(y_i(t) - (H\,\bar R_t)_i\big)$$
 #
-# τ = 0 is the pure twin. τ = ∞ keeps the whole miss, which at short leads is almost persistence.
-# The best τ depends on the storm, so `ResidualBlend` lets the twin choose. It keeps every candidate
-# τ in {0, 15 min, 30 min, 1 h, 2 h, ∞}. Each time a forecast's 15-minute lead comes due, it scores
-# all of them, and it uses the one with the lowest recent error for the next forecast. This is the
-# twin checking its own forecasts against the data as they arrive; nothing is fitted offline.
+# Here $\hat y_i(t+h)$ is the forecast for link $i$, $\bar R$ the twin's mean field, and τ the
+# *fade time*: how long the link's current miss is trusted to last.
+# * τ = 0 is the pure twin.
+# * τ = ∞ keeps the whole miss, which at short leads is almost persistence.
+#
+# Which is right depends on what the miss is. The two cases from the toy in section 2, scored at a
+# 30-minute lead: a quirk (miss 1 mm/h that stays) and a passing shower (miss 2 mm/h that will be
+# gone by then).
+
+# %%
+ex_taus = {"0": 0.0, "15 min": 0.25, "30 min": 0.5, "1 h": 1.0, "2 h": 2.0, "∞": np.inf}
+ex_h = 0.5                                                        # lead time: 30 minutes [h]
+print(f"{'tau':>7s}  {'fade':>5s}   error, quirk (miss 1, stays)   error, shower (miss 2, leaves)")
+for ex_lab, ex_tau in ex_taus.items():
+    ex_fade = 0.0 if ex_tau == 0 else np.exp(-ex_h / ex_tau)
+    print(f"{ex_lab:>7s}  {ex_fade:5.2f}   {abs(1.0 - ex_fade * 1.0):27.2f}   {abs(0.0 - ex_fade * 2.0):29.2f}")
+
+# %% [markdown]
+# For the quirk the best τ is ∞ (error 0); for the shower it is 0. No single τ suits both, so
+# `ResidualBlend` lets the twin choose. It keeps every candidate τ in {0, 15 min, 30 min, 1 h,
+# 2 h, ∞}. Each time a forecast's 15-minute lead comes due, it scores all of them, and it uses the
+# one with the lowest recent error for the next forecast. This is the twin checking its own
+# forecasts against the data as they arrive; nothing is fitted offline.
+#
+# Left: the mean forecast skill over the four storms. Right: which τ the twin used, forecast by
+# forecast.
 
 # %%
 hz = np.arange(1, 13)
@@ -317,19 +407,23 @@ for h in (1, 3, 6, 12):
 
 # %% [markdown]
 # On average the blend now beats persistence at every lead from 15 minutes to an hour (0.46 vs 0.38
-# at 15 minutes, 0.35 vs 0.27 at 30), and it ties at 5 minutes. The right panel shows how. On 25 July the twin soon learns to keep the miss for a long
-# time (τ = 2 h or ∞), so its forecast follows persistence where persistence is right. In the moving
-# storms it mostly picks τ = 0 or 15 minutes: the miss there is moving rain, and the twin's own
-# advection is the better guide.
+# at 15 minutes, 0.35 vs 0.27 at 30), and it ties at 5 minutes. The right panel shows how, and it
+# matches the toy:
+# * On 25 July the twin soon learns to keep the miss for a long time (τ = 2 h or ∞). The misses
+#   there are quirks, so its forecast follows persistence where persistence is right.
+# * In the moving storms it mostly picks τ = 0 or 15 minutes. The miss there is moving rain, and
+#   the twin's own advection is the better guide.
 #
 # The choice has a price. In the three moving storms the pure twin is a little better than the
 # blend (at 15 minutes 0.52 vs 0.48, 0.21 vs 0.18, 0.42 vs 0.34), because the blend spends some
 # forecasts on a τ that was right a few cycles earlier. On 25 July the blend gains 0.55 over the
-# twin and ties persistence. That trade is why the average goes up so much. Sixty minutes is still weak for every method; a single
-# storm velocity and a fixed decay are not enough for an hour of convective rain.
+# twin and ties persistence. That trade is why the average goes up so much.
+#
+# Sixty minutes is still weak for every method (blend 0.15, persistence 0.13). A single storm
+# velocity and a fixed decay are not enough for an hour of convective rain.
 
 # %% [markdown]
-# ## Conclusions
+# ## Summary
 # | | Chapter 8 | Chapter 9 |
 # |---|---|---|
 # | Map at the gauges (mean corr) | twin 0.59, IDW 0.69 | **hybrid 0.70**, a small edge over IDW in all four storms and on both gauge halves |
@@ -343,7 +437,5 @@ for h in (1, 3, 6, 12):
 # forecast of that link, made both better. The twin's state stays a model of the rain, and the
 # sensor model stays with the sensor.
 #
-# **Next: New York (Chapter 10).** OpenMesh has 359 links and its own personal weather stations, and
-# `pcpn_maps` already produces link rain rates there. Scoring would be against MRMS radar and ASOS
-# gauges over 52 storms, which is enough data to test a growth model per region rather than one
-# number for the whole domain.
+# **Next: Chapter 10** builds one twin that takes links, weather stations and radar together, over
+# the whole summer of 2015 in Gothenburg. The same twin moves to New York in Chapter 12.

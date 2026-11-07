@@ -2,33 +2,46 @@
 # # Chapter 11 · Project: distilling the twin into a fast network
 # 2D · first run about 1 h (teacher + 7 trainings), then cached · *Rain twin, part 5*
 #
-# Chapter 10's twin is slow: every 5 minutes it advects 40 ensemble members, runs a Kalman update
-# with about 770 observations, and needs the radar. As a *teacher* it has a lot going for it. It runs
-# over the whole summer, it is consistent in time, it fuses three sensors, and it gives a spread.
+# **In plain words.** The twin of Chapter 10 makes good rain maps, but it is slow and needs a
+# weather radar. Here a small neural network learns to copy the twin's maps while looking only
+# at the cheap ground sensors (radio links and home weather stations). Which map should such a
+# network learn from: the radar, a quick radar merge, or the twin? The twin. The copy scores
+# better at independent gauges than the twin itself, and much better than a copy of the radar.
 #
-# **Knowledge distillation** trains a small network, the *student*, to reproduce a teacher's
-# output from cheaper inputs. Here:
+# Chapter 10's twin is slow: every 5 minutes it moves 40 ensemble members with the storm, runs a
+# Kalman update with about 770 observations, and needs the radar. As a *teacher* it has a lot
+# going for it. It runs over the whole summer, it is consistent in time, it fuses three sensors,
+# and it gives a spread.
+#
+# **Knowledge distillation** trains a small, fast model, the *student*, to reproduce the output of
+# a big, slow one, the *teacher*, from cheaper inputs. Here:
 #
 # | | teacher | student |
 # |---|---|---|
-# | inputs | links, stations **and radar**, through time | link and station maps at t, t−5, t−10 min |
-# | method | ensemble Kalman filter with motion (`raintwin.system`) | 2-level U-Net, 216k weights (`raintwin.distill`) |
+# | inputs | links (L), stations (P) **and radar** (R), through time | link and station maps at t, t−5, t−10 min |
+# | method | ensemble Kalman filter (EnKF) with motion (`raintwin.system`) | U-Net with 216k weights (`raintwin.distill`) |
 # | output | now map and spread | the same two maps |
-# | cost per map | ~0.15 s on this laptop, and a radar feed | ~2 ms |
+# | cost per map | ~0.15 s on this laptop, and a radar feed | a few ms |
 #
-# The radar is **privileged information**: the teacher uses it during training; the student never
-# sees it. A student like this could run on a network that has links and stations but no good
-# radar.
+# A **U-Net** is a convolutional network for map-to-map tasks: it shrinks the map to see the large
+# scale, then grows it back to full size, with shortcuts that carry the fine detail across. "2
+# levels" means it shrinks twice.
 #
-# **Which teacher?** The fair test is three students with identical inputs and architecture,
+# The radar is **privileged information**: the teacher uses it to make the training targets; the
+# student never sees it. A student like this could run on a network that has links and stations
+# but no good radar.
+#
+# **Which teacher?** The fair test: three students with identical inputs and architecture,
 # trained on three different targets:
 # 1. the **radar** itself (the usual way to train a learned link map);
-# 2. FieldSense's static merge **RCP** (radar adjusted by links and stations);
+# 2. FieldSense's static merge **RCP**: the radar corrected by its misses at the links and
+#    stations, made afresh every 5 minutes (Chapter 10);
 # 3. the **twin**'s now map and spread.
 #
 # **Rules.** Students train on the training weeks, are picked by the validation weeks, and are
-# scored on the 10 test storms of Chapter 10, at the 10 city gauges that no teacher and no student
-# ever saw.
+# scored on Chapter 10's 10 test storms, at the 10 city gauges that no teacher and no student
+# ever saw. The score is hourly **NRMSE**: root-mean-square error over mean gauge rain (Chapter 7;
+# lower is better).
 
 # %%
 import sys, time, pickle; sys.path.insert(0, "..")
@@ -50,10 +63,64 @@ GI = np.round(c.gauges["y"] / c.dx).astype(int), np.round(c.gauges["x"] / c.dx).
 ext = (-1, c.x[-1] + 1, -1, c.y[-1] + 1)
 
 # %% [markdown]
+# ## A toy first: distillation on a line
+# The truth is a smooth curve. Three ways to train the same cheap student, a degree-5 polynomial
+# (6 numbers):
+# * on **15 noisy sensors** (the only direct data);
+# * on a **sensor that sees everywhere but reads 40 % low** (like a weak radar);
+# * on a **teacher**: a slow model that averages 200 noisy runs at every point, like an ensemble
+#   mean. It is close to the truth, with a little jitter left.
+
+# %%
+ex_rng = np.random.default_rng(11)
+ex_x = np.linspace(0, 1, 400)
+
+
+def ex_truth(x):
+    return 2 + np.sin(2 * np.pi * x) + 0.5 * np.sin(4 * np.pi * x)
+
+
+def ex_teacher(x, members=200):
+    """Slow: the mean of 200 noisy model runs at every point, like an ensemble mean."""
+    return (ex_truth(x) + ex_rng.normal(0, 2.0, (members, x.size))).mean(0)
+
+
+def ex_rmse(y):
+    return np.sqrt(np.mean((y - ex_truth(ex_x)) ** 2))
+
+
+ex_xs = np.sort(ex_rng.uniform(0, 1, 15))
+ex_targets = {                                                     # (where, value) pairs to fit
+    "15 noisy sensors": (ex_xs, ex_truth(ex_xs) + ex_rng.normal(0, 0.5, ex_xs.size)),
+    "a sensor that reads 40 % low": (ex_x, 0.6 * ex_truth(ex_x) + ex_rng.normal(0, 0.5, ex_x.size)),
+    "the teacher": (ex_x, ex_teacher(ex_x)),
+}
+print(f"the teacher itself (200 runs per point): RMSE {ex_rmse(ex_targets['the teacher'][1]):.2f}")
+ex_fig, ex_ax = plt.subplots(figsize=(8, 3.6))
+ex_ax.plot(ex_x, ex_truth(ex_x), color=viz.INK, lw=2.2, label="truth")
+ex_ax.plot(ex_x, ex_targets["the teacher"][1], ".", color=viz.MUTED, ms=2, label="teacher's labels")
+ex_ax.plot(*ex_targets["15 noisy sensors"], "o", color=viz.DATA, ms=5, label="15 noisy sensors")
+for (ex_k, (ex_xt, ex_yt)), ex_col in zip(ex_targets.items(), (viz.ORANGE, viz.MAGENTA, viz.TWIN)):
+    ex_p = np.polyfit(ex_xt, ex_yt, 5)                              # the student: 6 numbers
+    print(f"student trained on {ex_k:28s}: RMSE {ex_rmse(np.polyval(ex_p, ex_x)):.2f}")
+    ex_ax.plot(ex_x, np.polyval(ex_p, ex_x), color=ex_col, lw=1.6, label=f"student <- {ex_k}")
+ex_ax.set(xlabel="x", ylabel="value", title="A degree-5 polynomial (the student) fitted to three targets")
+ex_ax.legend(fontsize=7, ncol=2)
+plt.show()
+
+# %% [markdown]
+# Three lessons, all of which come back in the real exam below:
+# * **The student is only as good as its target.** Trained on the low sensor, it is low too
+#   (pink), however much data it gets.
+# * **A teacher gives labels everywhere.** The 15 sensors leave gaps, and the polynomial swings
+#   wildly between and beyond them (orange).
+# * **The student can beat its teacher** (blue: 0.11 against 0.15). It is too simple to copy
+#   the teacher's random jitter, so it keeps only the smooth, predictable part.
+#
 # ## 1. The teacher's lessons
-# The teacher runs over every wet period of the training and validation weeks (domain-mean link
-# rain above 0.03 mm/h, padded by an hour). This is the slow part, so it is cached
-# (`tools/teacher_labels.py` makes the same file).
+# The teacher (the full twin, LPR) runs over every wet period of the training and validation
+# weeks: domain-mean link rain above 0.03 mm/h, padded by an hour. This is the slow part, so it is
+# cached (`tools/teacher_labels.py` makes the same file).
 
 # %%
 f = CACHE / "teacher_openmrg.npz"
@@ -72,10 +139,14 @@ print(f"teacher ({T['sensors']}): {len(idx)} wet steps, {len(np.unique(T['window
 
 # %% [markdown]
 # ## 2. Inputs and targets
-# Inputs: the link map **C** (FieldSense's line IDW), the station map **P**, and where each one has
-# data (**Ci**, **Pi**), at three times: 12 channels. Rain maps go in as log(1 + R).
-# Targets, also log(1 + R): the radar, RCP, or the twin's now map plus its spread. The radar and
-# RCP losses skip cells where the radar is missing.
+# * **Inputs**, 12 channels: the link map **C** (FieldSense's IDW of the links along their
+#   paths), the station map **P**, and two masks of where each has data (**Ci**, **Pi**), each at
+#   three times. Rain maps go in as log(1 + R) (Chapter 7: log space keeps heavy rain from
+#   dominating).
+# * **Targets**, also log(1 + R): the radar, RCP, or the twin's now map plus its spread. The radar
+#   and RCP losses skip cells where the radar is missing.
+#
+# The panels show one training step: the two inputs, then the three possible targets.
 
 # %%
 X = distill.stack_inputs(c, idx)
@@ -104,9 +175,13 @@ plt.show()
 
 # %% [markdown]
 # ## 3. Training
-# Same network, same inputs, same 25 epochs (AdamW, cosine learning rate), best validation epoch
-# kept. The twin and RCP students are trained with three seeds each, so that a difference between
-# them can be told from training noise.
+# Same network, same inputs, same 25 epochs (an **epoch** is one pass over the training data;
+# optimiser AdamW, learning rate lowered along a cosine). The epoch with the lowest validation
+# loss is kept. The twin and RCP students are trained with three **seeds** each (different random
+# starting weights), so that a difference between teachers can be told from training noise.
+#
+# The plot shows each loss divided by its first validation loss: dashed is training, solid is
+# validation. Flat solid lines mean training has converged.
 
 # %%
 SEEDS = {"radar": [0], "RCP": [0, 1, 2], "twin": [0, 1, 2]}
@@ -143,12 +218,14 @@ ax.legend(fontsize=8)
 plt.show()
 
 # %% [markdown]
-# The twin is the easiest teacher to imitate: its best validation loss is several times lower than
-# for the other two. It is smooth and consistent from one step to the next, so most of it can be
-# predicted from links and stations. The radar is the hardest: much of what it shows (its own noise,
-# its bias against the links) cannot be predicted from the links.
+# The twin is the easiest teacher to imitate: its best validation loss (0.014) is about 3 times
+# lower than RCP's (0.038) and 4 times lower than the radar's (0.057). It is smooth and consistent from step to step,
+# so most of it can be predicted from links and stations. The radar is the hardest: much of what
+# it shows (its own noise, its bias against the links) cannot be predicted from the links.
 #
 # ## 4. The exam: 10 storms, 10 gauges
+# Each student, and the static maps for reference, scored on the test storms. In the chart, bars
+# are the mean over seeds and whiskers the range; grey bars are static maps.
 
 # %%
 SPIN = 12
@@ -225,22 +302,24 @@ plt.show()
 
 # %% [markdown]
 # **Reading the exam.**
-# * **Trained on the radar, the student is bad** (1.63, half the rain missing). It learns the
-#   radar's level and the radar's misses. A learned link map is only as good as the map it is
-#   trained on.
-# * **Trained on the twin, the student scores 1.02** over three seeds (1.00 to 1.03). That is
-#   better than IDW of the same inputs (1.06) and better than **its own teacher** (1.06). The
-#   student cannot copy the teacher's step-to-step noise, only what is predictable from links and
-#   stations, and that part turns out to be the better map at the gauges.
-# * **Trained on RCP, the student is about as good on its best seed (1.00) and a little less
-#   steady**: 1.00 to 1.05 over the seeds. RCP is rebuilt from scratch every 5 minutes and jumps
-#   where the radar jumps; the twin's targets change smoothly. The average gap between the two
-#   teachers (1.02 against 1.03) is small, and three seeds are not many, so read it as "at least
-#   as good and a little steadier", not as a clear win.
+# The three lessons of the toy, on real data:
+# * **Trained on the radar, the student is bad** (1.63, 48 % low). It learns the radar's level and
+#   the radar's misses. A learned link map is only as good as the map it is trained on.
+# * **Trained on the twin, the student scores 1.02** over three seeds (1.00 to 1.03). That beats
+#   IDW of the same inputs (1.06) and **its own teacher** (1.06). The student cannot copy the
+#   teacher's step-to-step noise, only what is predictable from links and stations, and that part
+#   is the better map at the gauges.
+# * **Trained on RCP, the student is as good on its best seed (1.00) and a little less steady**
+#   (1.00 to 1.05 over seeds). RCP is rebuilt from scratch every 5 minutes and jumps where the
+#   radar jumps; the twin's targets change smoothly. The mean gap (1.02 against 1.03) is small and
+#   three seeds are few, so read it as "at least as good and a little steadier", not a clear win.
 # * The best static map, RCP, still wins (0.99). But it needs the radar at run time; the student
 #   does not.
 #
 # ## 5. Maps
+# The heaviest step of 28 July. Top row: radar, RCP, and IDW of the student's own inputs. Bottom
+# row: the radar student, the twin student and the twin student's spread. Look at how much of
+# the radar's structure each student recovers without seeing the radar.
 
 # %%
 st = steps[[i for i, (n, _, _) in enumerate(c.events()) if n == "20150728T03"][0]]
@@ -267,8 +346,9 @@ plt.show()
 # %% [markdown]
 # ## 6. Is the learned spread honest?
 # The twin student also predicts the teacher's spread. If the spread were a calibrated standard
-# deviation, a gauge reading would fall within mean ± k·spread for the share of a normal
-# distribution: 68 % at k = 1, 95 % at k = 2.
+# deviation, the share of gauge readings within mean ± k·spread would follow the normal
+# distribution: 68 % at k = 1, 95 % at k = 2 (dashed curve). The blue curve is what the student
+# achieves; the further below the dashed one, the more over-confident.
 
 # %%
 m = outs[("twin", 0)][:, 0][:, GI[0], GI[1]]
@@ -290,22 +370,25 @@ scale = np.quantile(np.abs(G[ok] - m[ok]) / np.maximum(s[ok], 1e-3), 0.95) / 2
 print(f"the spread would need to be {scale:.1f} times larger for 95 % at k = 2")
 
 # %% [markdown]
-# The learned spread is far too narrow, like the teacher's (Chapter 10): it would need to be more
-# than ten times larger. A single scale factor fitted on the validation weeks is the standard
-# fix, but an error that large says the teacher's spread describes the ensemble, not the gap
-# between a 2 km map and a gauge. Before the spread is quoted as an error bar, the teacher's
-# noise model has to include that sub-cell variability.
+# The learned spread is far too narrow, like the teacher's (Chapter 10): 17 % inside ± 2 spreads
+# where 95 % is expected, so it would need to be 12.7 times larger. A single scale factor fitted on
+# the validation weeks is the standard fix. But an error that large says the teacher's spread
+# describes the ensemble, not the gap between a 2 km map and a gauge. Before the spread is quoted
+# as an error bar, the teacher's noise model has to include rain variability within a cell.
 #
-# ## Conclusions
-# * A twin is a good teacher. Distilled into a 2 ms network that sees only links and stations, it
-#   gives a better map at independent gauges than IDW of the same data and than a student trained
-#   on the radar, and a slightly steadier one than a student trained on the static merge.
-# * The student beat its own teacher at the gauges (1.02 against 1.06): it keeps what is
-#   predictable and drops the teacher's noise.
-# * Training a link map on radar copies the radar's errors. On a network whose radar is weak, the
-#   target matters more than the architecture.
-# * The spread can be distilled too, but it inherits the teacher's over-confidence, by a factor
-#   of about ten.
+# ## Summary
+# * **A twin is a good teacher.** A fast U-Net that sees only links and stations, trained on the
+#   twin, scores NRMSE **1.02** over three seeds: better than IDW of the same data (1.06) and much
+#   better than a student trained on the radar (1.63).
+# * **The student beat its own teacher** (1.02 against 1.06): it keeps what is predictable from
+#   its inputs and drops the teacher's noise.
+# * **Twin against RCP as teacher:** about as good on the best seed (1.00 each), a little steadier
+#   across seeds (1.00 to 1.03 against 1.00 to 1.05). RCP itself, which needs the radar, still
+#   leads (0.99).
+# * **The target matters more than the architecture.** Training a link map on a weak radar copies
+#   the radar's errors.
+# * **The spread can be distilled too**, but it inherits the teacher's over-confidence: about ten
+#   times too narrow.
 #
 # **Next.** Recalibrate the spread on validation weeks; add the twin's forecast as a second target
 # so the student also nowcasts; and try the same teacher-student pair in New York (Chapter 12),

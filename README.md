@@ -1,6 +1,6 @@
 # Digital Twins of Spatio-Temporal Fields: 1D → 2D
 
-Digital twins of physical fields in 13 executed Jupyter notebooks. Part I builds the methods on
+Digital twins of physical fields in 14 executed Jupyter notebooks, starting from the basics. Part I builds the methods on
 two simulated systems, a heated rod (1D) and a stirred contaminated tank (2D): from a 10-line
 finite-difference solver to a twin that detects a hidden leak, locates it, forecasts what-if
 scenarios and recommends an action. Parts II and III apply them to rain: a twin that maps and
@@ -11,11 +11,12 @@ from Gothenburg, New York and Emilia-Romagna.
 
 ## Contents
 ### Part I · Methods on simulated fields
-Six chapters, each going from the intuition and the math to code; results are checked against an
+Chapter 0 covers the basics. Then six chapters, each going from the intuition and a small worked example to the math and the code; results are checked against an
 exact solution or the simulated truth wherever there is one.
 
 | # | Chapter | Dim | Content |
 |---|---|---|---|
+| 0 | `00_start_here` | – | the basics on numbers small enough to check by hand: arrays and slicing, a derivative as a slope, stepping a model in time (a cooling coffee), noise and why averaging helps, a matrix as a sensor ($y = Hu$), least squares, merging two uncertain numbers (the one-number Kalman filter), RMSE and NRMSE. Skip it if you know these |
 | 1 | `01_foundations_physics_and_sensors` | 1D | what a twin is, the heat equation derived from energy bookkeeping, finite differences with a convergence study, stability (amplification factor), Crank-Nicolson, the observation operator H, noise, interpolation limits, open-loop drift, and how wrong parameters and wrong inputs can cancel |
 | 2 | `02_calibration_and_kalman_1d` | 1D | least squares as maximum likelihood, Gauss-Newton by hand, loss landscapes, identifiability, error bars, sensor placement; the Kalman filter from a single number up to a whole field, state augmentation, NIS, tuning |
 | 3 | `03_2d_fields_and_enkf` | 2D | flattening and the 5-point Laplacian, upwind advection, Péclet number, mass balance; an EnKF toy example, then joint state-parameter estimation, inflation, localization |
@@ -40,7 +41,7 @@ city gauges that are only used for scoring. Data come from FieldSense's 5-minute
 | # | Chapter | Result |
 |---|---|---|
 | 10 | `10_rain_twin_system` | one twin, any mix of links / stations / radar. Its best map (NRMSE 1.05 at the gauges) beats every static map without radar, and loses to FieldSense's radar merge RCP (0.99). Radar enters best in log space, or as the base of a twin of the radar's *error*. The twin learns storm motion; its spread is far too narrow. Its radar bias was frozen at the first update (found in ch 13); unfreezing it improves the twin mean but not the best map |
-| 11 | `11_distilling_the_twin` | knowledge distillation: a 2 ms U-Net that sees only links and stations, trained on the twin (which saw the radar). NRMSE 1.02 over three seeds: better than its teacher (1.06), than IDW of the same inputs (1.06) and than the same network trained on radar (1.63); a little steadier than one trained on the static merge (1.00 to 1.05). Its spread is about ten times too narrow |
+| 11 | `11_distilling_the_twin` | knowledge distillation: a fast U-Net (a few ms per map) that sees only links and stations, trained on the twin (which saw the radar). NRMSE 1.02 over three seeds: better than its teacher (1.06), than IDW of the same inputs (1.06) and than the same network trained on radar (1.63); a little steadier than one trained on the static merge (1.00 to 1.05). Its spread is about ten times too narrow |
 | 12 | `12_new_york_transfer` | the same twin and student, untuned, in New York in winter (26 links, 27 stations, MRMS radar, 4 airport gauges). The ranking flips: stations beat links, the radar alone beats the links, RCP is best again (0.43). The twin with all sensors ties IDW (0.58); links only, it fails (1.43) because the gauges are 4 to 14 km from any link. Distillation does not transfer: a twin that leans on a good radar is a poor teacher for a radar-free student (0.83), and RCP is the better teacher (0.56 to 0.57). Unfreezing the radar bias here makes the twin worse (0.58 to 0.84): with few ground sensors the bias runs off |
 | 13 | `13_emilia_romagna` | the same twin in Emilia-Romagna (10 storms, about 130 links, 300 gauges 5 km apart, a radar 51 % high), hourly data, scored on FieldSense's 5-fold held-out gauges. It does not transfer: untuned, its best map (radar only, 2.02) barely beats the raw radar (2.21) and gauges or links make it worse. Two fixes (gauges observed in log space; a random walk on the radar's bias, which was frozen at its first estimate here and in ch 10 and 12) bring the full twin to 1.93, still behind gauge IDW (1.58) and FieldSense's KED (1.27) in every storm. At one step an hour, showers do not survive from step to step, and the twin is left as a weaker interpolator than kriging |
 
@@ -55,7 +56,7 @@ FieldSense checkout (`FIELDSENSE_DIR`, default `~/PycharmProjects/FieldSense`). 
 the OpenSense OpenMRG example subset (`OPENMRG_DIR`, default `~/data/cml/openmrg/_sample_8d`).
 
 Most chapters run in under a minute. Chapter 5 trains four PINNs and needs about 8 minutes on a
-laptop CPU, and Chapter 9 about 15. The original 10-notebook version is kept in `archive/`.
+laptop CPU, and Chapter 9 about 45. The original 10-notebook version is kept in `archive/`.
 
 ## Layout
 

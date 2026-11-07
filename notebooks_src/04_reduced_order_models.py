@@ -2,13 +2,21 @@
 # # Chapter 4 · Reduced-order models: a twin that runs in real time
 # 2D
 #
-# Chapter 3's EnKF ran 40 full simulations every step. In real plants a twin must keep up with
-# the clock, often on modest hardware. The way out: a 64×64 field has 4,096 numbers, but the
-# fields a tank actually produces are **far more structured than random**. They are smooth blobs
-# being swirled and diffused. **Reduced-order models (ROMs)** find a few dozen patterns (*modes*)
-# and evolve only their weights:
+# **In plain words.** A full simulation of the tank tracks thousands of numbers and is too slow to
+# run many times a second. But the patterns the tank actually makes are simple: a few blobs being
+# swirled and smoothed. So we learn a short list of typical shapes from past simulations, and
+# describe each moment as "this much of shape 1, that much of shape 2, ...". Tracking a few dozen
+# such amounts instead of thousands of cells makes the twin about 100 times faster, fast enough to
+# run in real time.
+#
+# Chapter 3's EnKF ran 40 full simulations every step. A 64×64 field has 4,096 numbers, but the
+# fields a tank produces are **far more structured than random**. **Reduced-order models (ROMs)**
+# find a few dozen fixed spatial patterns $\phi_i(x,y)$ (the **modes**) and evolve only their
+# weights $a_i(t)$:
 #
 # $$c(x,y,t) \approx \bar c(x,y) + \sum_{i=1}^{r} a_i(t)\,\phi_i(x,y),\qquad r \ll n$$
+#
+# Here $\bar c$ is the average field, $r$ the number of modes kept and $n$ the number of grid cells.
 #
 # | Tool | Question it answers |
 # |---|---|
@@ -18,7 +26,7 @@
 # | **QR sensor placement** | where should $p$ sensors go to recover the $r$ modes? |
 # | **Reduced Kalman filter** | real-time data assimilation in mode space |
 #
-# Builds on Chapters 1–3 and on the singular value decomposition, summarised below.
+# Builds on Chapters 1–3 and on the singular value decomposition (SVD), introduced below.
 #
 # %%
 import sys; sys.path.insert(0, "..")
@@ -34,14 +42,45 @@ from dtwin.assimilation import KalmanFilter
 viz.set_style()
 
 # %% [markdown]
-# ## 0. Warm-up: compressing the heated rod of Chapter 1
-# Before 2D, the whole idea on data you already know. Simulate the rod with a heater that wanders
-# and changes power, store every snapshot as a **row** of $X$, and take the SVD.
+# ## 0. Warm-up: what a mode is, and the SVD
+# **A mode is a fixed shape in space.** Its weight says how much of that shape is present at each
+# instant. A tiny made-up example: a rod of 5 cells whose temperature is always a mix of two
+# shapes, a hump in the middle and a tilt from left to right. Six snapshots, each a row of the
+# **snapshot matrix** $X$:
+
+# %%
+ex_hump = np.array([0., 1., 2., 1., 0.])
+ex_tilt = np.array([-2., -1., 0., 1., 2.])
+ex_w1 = np.array([1.0, 2.0, 3.0, 3.0, 2.0, 1.0])     # weight of the hump at times 0..5
+ex_w2 = np.array([0.5, 0.0, -0.5, 0.5, 0.0, -0.5])   # weight of the tilt
+ex_X = np.outer(ex_w1, ex_hump) + np.outer(ex_w2, ex_tilt)
+print("X (6 snapshots x 5 cells):\n", ex_X)
+
+ex_U, ex_S, ex_Vt = np.linalg.svd(ex_X, full_matrices=False)
+print("singular values sigma_i:", ex_S.round(3))
+print("energy share sigma_i^2 / sum(sigma^2):", (ex_S**2 / (ex_S**2).sum()).round(3))
+print("mode 1 (v_1):", ex_Vt[0].round(3))
+print("mode 2 (v_2):", ex_Vt[1].round(3))
+ex_X1 = ex_S[0] * np.outer(ex_U[:, 0], ex_Vt[0])     # keep one mode only
+print(f"relative error keeping 1 mode: {np.linalg.norm(ex_X1 - ex_X) / np.linalg.norm(ex_X):.3f}")
+
+# %% [markdown]
+# Thirty numbers, but only two non-zero singular values: the SVD finds that the data are built
+# from two shapes. Mode 1 is the hump (up to sign and scale), mode 2 the tilt. Their
+# **energy** shares ($\sigma_i^2$ over the total) say how much of the data each carries: 94% and
+# 6%. Keeping only the hump leaves a relative error of 0.237, which is $\sqrt{0.056}$, the square
+# root of the energy thrown away. Real data are never exactly rank 2, but their singular values
+# still drop fast, and that is what makes compression work.
 #
-# **The SVD in one sentence:** $X = \sum_i \sigma_i\,\mathbf u_i \mathbf v_i^\top$. Each term is
+# **The SVD in general:** $X = \sum_i \sigma_i\,\mathbf u_i \mathbf v_i^\top$. Each term is
 # *one spatial pattern* $\mathbf v_i$ (a mode) times *one time signal* $\sigma_i \mathbf u_i$ (its
-# weight over time). The terms come sorted from most to least important. Keep the first $r$ and you
-# have the **best possible** rank-$r$ approximation in the least-squares sense (Eckart-Young theorem).
+# weight over time). The terms come sorted from largest $\sigma_i$ to smallest. Keep the first $r$
+# and you have the **best possible** rank-$r$ approximation in the least-squares sense
+# (Eckart-Young theorem). Applied to snapshots, this is called **POD** (proper orthogonal
+# decomposition).
+#
+# Now the heated rod of Chapter 1, with a heater that wanders and changes power: 751 snapshots
+# of 121 cells.
 
 # %%
 rod = Heat1D(nx=121, alpha=0.01, dt=0.02)
@@ -69,15 +108,17 @@ axes[2].set_title(f"Rank-{r} reconstruction error (scale ±0.01)")
 plt.show()
 
 # %% [markdown]
-# Three numbers per instant, instead of 121, already capture 98.8% of the energy
-# (about 11% error), and eight numbers bring the error below 1%. Mode 1 looks like "the average hump", mode 2 like "the hump shifted left or right", and
-# mode 3 like "narrower or wider". POD discovers the physically meaningful degrees of freedom by
-# itself.
+# Left: the singular values, on a log scale. Middle: the first three modes. Right: the error
+# left after keeping three modes, over space (x) and time.
 #
-# A sharp front that *moves* across the domain needs many more modes than this wandering blob. A
-# fixed set of spatial patterns has to represent a feature at every position it visits. A
-# narrow moving feature looks different at every instant, so the singular values decay slowly.
-# This is the *Kolmogorov n-width* problem mentioned at the end of this chapter.
+# Three numbers per instant, instead of 121, capture 98.8% of the energy (about 11% error).
+# Eight numbers bring the error below 1%. Mode 1 looks like "the average hump", mode 2 like "the
+# hump shifted left or right", and mode 3 like "narrower or wider". POD finds the physically
+# meaningful degrees of freedom by itself.
+#
+# A sharp front that *moves* across the domain needs many more modes. A fixed set of patterns
+# has to represent the front at every position it visits, so the singular values decay slowly.
+# This is the *Kolmogorov n-width* problem, back in the caveats at the end.
 #
 # Now the 2D tank.
 
@@ -86,8 +127,10 @@ rng = np.random.default_rng(21)
 
 # %% [markdown]
 # ## 1. Training data: many runs of the full model
-# 40 trajectories from random initial contaminations, 60 snapshots each (every 0.5 time units).
-# One extra trajectory is held out as the **test** case. The ensemble solver runs all of them at once.
+# 40 trajectories (simulation runs) from random initial contaminations, 61 snapshots each (every
+# 0.5 time units, 2,440 in all). One extra trajectory is held out as the **test** case: the ROM never
+# sees it during training. The full-order model (FOM, the full 64×64 solver) runs all of them at
+# once. The panels show the test run at four times.
 
 # %%
 N_GRID = 64
@@ -111,8 +154,10 @@ plt.show()
 
 # %% [markdown]
 # ## 2. POD: the energy is concentrated in a few modes
-# We do *not* subtract the mean here, because the dynamics are linear and homogeneous, so the
-# zero field must be representable.
+# Same SVD, now on the 2,440 × 4,096 matrix of training snapshots. We do *not* subtract the mean
+# field here: the dynamics are linear and have no source, so an empty tank (the zero field) must
+# be representable. Left: singular values. Right: cumulative energy, the share of
+# $\sum\sigma_i^2$ captured by the first $r$ modes, with the $r$ needed for 90%, 99% and 99.9%.
 
 # %%
 pod = POD().fit(snapshots, r=200, center=False)
@@ -129,6 +174,10 @@ axes[1].set(xlabel="number of modes r", ylabel="cumulative energy", title="Energ
             xscale="log")
 plt.show()
 
+# %% [markdown]
+# The first 12 modes, each a 64×64 pattern (red positive, blue negative). Mode 1 is one broad
+# blob; higher modes have more and smaller blobs, the way higher harmonics have more wiggles.
+
 # %%
 fig, axes = plt.subplots(2, 6, figsize=(14, 5), constrained_layout=True)
 for i, ax in enumerate(axes.flat):
@@ -142,6 +191,10 @@ plt.show()
 
 # %% [markdown]
 # ## 3. How many modes do we need for the *test* run?
+# **Encode** a test snapshot (compute its $r$ mode weights, $a = \Phi^\top c$ with $\Phi$ the
+# matrix whose columns are the modes), then **decode** it back ($\Phi a$) and measure what was lost.
+# Left: the error against $r$. Right: one snapshot rebuilt from 5, 20 and 80 modes, next to the
+# full field.
 
 # %%
 test_flat = test.reshape(len(ts), -1)
@@ -163,9 +216,44 @@ plt.show()
 
 # %% [markdown]
 # ## 4. DMD: dynamics as decaying, rotating modes
-# DMD fits the best linear map $x_{k+1}\approx A x_k$ from one trajectory and diagonalises it.
-# Each eigenvalue $\lambda_j$ says how a mode evolves per step: $|\lambda_j|<1$ decays, and
-# $\arg\lambda_j$ is a rotation frequency (the vortex turning the plume).
+# POD gives shapes but says nothing about how they move. **DMD** (dynamic mode decomposition)
+# fits the best linear map $x_{k+1}\approx A x_k$ from one trajectory: "next snapshot = matrix
+# times this snapshot". The eigenvalues $\lambda_j$ of $A$ (complex numbers) say how each pattern
+# evolves per step:
+# * $|\lambda_j|$ is the factor its size is multiplied by: below 1 it decays
+# * $\arg\lambda_j$ (the angle of $\lambda_j$ in the complex plane) is how far it rotates per step
+#
+# A 2-number example: a point that turns by 10° and shrinks by 5% each step, like a blob carried
+# round a vortex while it fades. We generate 30 steps, then recover $A$ from the data alone by
+# least squares (Chapter 0's line fit, with a matrix instead of a slope).
+
+# %%
+ex_th = np.deg2rad(10)
+ex_A = 0.95 * np.array([[np.cos(ex_th), -np.sin(ex_th)],
+                        [np.sin(ex_th),  np.cos(ex_th)]])
+ex_traj = [np.array([1.0, 0.0])]
+for ex_step in range(30):
+    ex_traj.append(ex_A @ ex_traj[-1])
+ex_traj = np.array(ex_traj)                                       # (31 snapshots, 2)
+
+ex_Afit = np.linalg.lstsq(ex_traj[:-1], ex_traj[1:], rcond=None)[0].T   # x_{k+1} = A x_k
+ex_eig = np.linalg.eigvals(ex_Afit)
+print("fitted A:\n", ex_Afit.round(4))
+print("eigenvalues:", ex_eig.round(4))
+print(f"|lambda| = {np.abs(ex_eig[0]):.3f} (5% decay per step),  "
+      f"angle = {np.degrees(abs(np.angle(ex_eig[0]))):.1f} degrees per step")
+
+ex_fig, ex_ax = plt.subplots(figsize=(4, 4))
+ex_ax.plot(ex_traj[:, 0], ex_traj[:, 1], "o-", color=viz.TWIN, ms=3)
+ex_ax.set(aspect="equal", xlabel="$x_1$", ylabel="$x_2$", title="Rotate 10°, shrink 5% per step")
+plt.show()
+
+# %% [markdown]
+# The fit recovers $A$ exactly, and its eigenvalues give back the decay and the rotation. On the
+# tank the state has 4,096 numbers, so DMD first projects onto $r = 25$ POD modes, fits $A$ there
+# and diagonalises it. Left plot: the eigenvalues; all inside the unit circle means every pattern
+# decays. Right: the same as growth rate and frequency per unit time ($\omega = \ln\lambda/\Delta t$),
+# with dot size the mode's amplitude.
 
 # %%
 dmd = DMD().fit(test_flat[:40], r=25, dt=dts)
@@ -185,10 +273,16 @@ dmd_err = np.linalg.norm(pred - test_flat, axis=1) / np.linalg.norm(test_flat, a
 
 # %% [markdown]
 # ## 5. Operator inference: a ROM that generalises to new initial conditions
-# DMD from one trajectory only knows that trajectory. Instead, learn a reduced linear operator
-# $A_r$ from **all** training runs in POD coordinates:
+# DMD from one trajectory only knows that trajectory. **Operator inference** does the same
+# least-squares fit as the 2-number example above, but on the POD weights of **all** 40 training
+# runs, with $R = 40$ modes:
 # $$a_{k+1} = A_r a_k,\qquad A_r = \arg\min \sum\|a_{k+1}-A_r a_k\|^2$$
-# Then forecast the unseen test run from its initial condition only, and compare speed.
+# $A_r$ is a 40×40 matrix: the ROM. We then forecast the unseen test run from its initial
+# condition only, and compare speed with the full model.
+#
+# Left plot: forecast error over time. Orange is DMD fitted to this very run (snapshots before the
+# dotted line), so it is not a fair forecast; blue is the ROM, which never saw this run; dashed
+# grey is the best any 40-mode model could do. Right: wall time for one run.
 
 # %%
 R = 40
@@ -223,11 +317,45 @@ axes[1].set(yscale="log", ylabel="wall time (s)", title=f"ROM is {fom_single/rom
 plt.show()
 
 # %% [markdown]
+# The ROM follows the dashed floor. Its error is large at first, when the initial blobs are too
+# sharp for 40 modes, and falls to a few percent as diffusion smooths them. In this run it is
+# 107× faster than the full model. DMD fits its own run almost perfectly but its error grows a few
+# time units into the extrapolation.
+#
 # ## 6. Where to put the sensors? QR pivoting
-# To recover $r$ mode coefficients from $p\ge r$ point sensors we solve
-# $y = \Phi_{[\text{sensors}]}\,a$ by least squares. The conditioning of $\Phi_{[\text{sensors}]}$
-# decides how much sensor noise gets amplified. **QR with column pivoting** on $\Phi^\top$ greedily
-# picks the rows that keep it well-conditioned (Manohar et al., 2018).
+# With $p$ point sensors we want back the $r$ mode weights $a$. The sensors see
+# $y = \Phi_{[\text{sensors}]}\,a$ + noise, where $\Phi_{[\text{sensors}]}$ keeps only the rows of
+# $\Phi$ at the sensor cells (it plays the role of $H$). We solve for $a$ by least squares
+# (**gappy reconstruction**). How much sensor noise gets amplified depends on the
+# **condition number** of $\Phi_{[\text{sensors}]}$: near 1 is good, large is bad.
+#
+# A tiny case: 2 modes on 4 cells, 2 sensors. Two sensors where the modes look almost alike,
+# versus two where they differ:
+
+# %%
+ex_m2 = np.array([1.0, 0.8, -0.8, -1.0])
+ex_Phi = np.c_[np.full(4, 0.5), ex_m2 / np.linalg.norm(ex_m2)]   # 2 orthonormal modes (columns) on 4 cells
+print("modes on the 4 cells (rows = cells):\n", ex_Phi.round(3))
+ex_a_true = np.array([1.0, 0.5])
+ex_noise = np.array([0.01, -0.01])                    # the same small sensor error in both layouts
+for ex_cells in [[0, 1], [0, 3]]:
+    ex_Hs = ex_Phi[ex_cells]
+    ex_y = ex_Hs @ ex_a_true + ex_noise
+    ex_a = np.linalg.solve(ex_Hs, ex_y)
+    print(f"sensors at cells {ex_cells}: condition number {np.linalg.cond(ex_Hs):6.1f}, "
+          f"recovered a = {ex_a.round(3)}  (true {ex_a_true})")
+
+# %% [markdown]
+# At cells 0 and 1 the two rows are nearly the same (0.5, 0.55 and 0.5, 0.44), so the sensors can
+# hardly tell the modes apart: condition number 18, and a ±0.01 sensor error becomes an error of
+# 0.18 in each weight. At cells 0 and 3 the rows differ (condition number 1.1) and the error in
+# $a$ stays about the size of the sensor error. On a real grid we cannot try every layout, so **QR with column
+# pivoting** on $\Phi^\top$ greedily picks one sensor at a time, each time the cell that adds the
+# most new information, which keeps the condition number low (Manohar et al., 2018).
+#
+# Left plot: reconstruction error of the test run with 20 modes, against the number of sensors,
+# for three layouts. Right: 25 QR and 25 random sensors over a map of where the modes are
+# strongest; the condition number is under each map.
 
 # %%
 r_s = 20
@@ -271,16 +399,22 @@ plt.show()
 
 # %% [markdown]
 # **Reading the plot:**
-# * At a tight budget ($p \approx r$) QR wins by orders of magnitude. Random sensors often cluster,
-#   so $\Phi_{[\text{sensors}]}$ is nearly singular and noise is amplified enormously (condition numbers in the maps).
-# * With generous oversampling ($p \gg r$) any well-spread layout works, and the regular grid catches up.
-# * Nobody reaches the dashed floor: energy in the discarded modes **aliases** into the fitted
-#   coefficients. More sensors cannot fix this; only more modes (and then more sensors) can.
+# * At a tight budget ($p \approx r$) QR wins by a wide margin over random sensors. Random sensors
+#   often cluster, which is the "cells 0 and 1" case above at scale: condition number 40.9 for 25
+#   random sensors against 3.5 for 25 QR sensors.
+# * With generous oversampling ($p \gg r$) any well-spread layout works, and the regular grid
+#   catches up (from 30 sensors on it is slightly ahead).
+# * Nobody reaches the dashed floor: the part of the field outside the 20 modes is still seen by
+#   the sensors and gets wrongly blamed on the fitted weights (**aliasing**). More sensors cannot
+#   fix this; only more modes (and then more sensors) can.
 #
 # ## 7. Putting it together: a reduced Kalman filter twin
-# Combine the ROM dynamics $A_r$ with the QR sensors: a Kalman filter in a 40-dimensional space
-# instead of 4,096. Unlike the full KF this costs microseconds per step. We start the twin from an
-# empty tank (it knows nothing about the initial contamination) and let 45 noisy QR sensors pull it in.
+# Combine the ROM dynamics $A_r$ with the QR sensors: a Kalman filter on the 40 mode weights
+# instead of 4,096 cells. In Chapter 2's notation the state is $a$, the model is $A_r$, the
+# observation operator is $H_r = \Phi_{[\text{sensors}]}$, and $Q_r$ is a small model-error
+# covariance. We start the twin from an empty tank (it knows nothing about the initial
+# contamination) and let 45 noisy QR sensors pull it in. The plot compares its error with the
+# best the 40 modes allow; the animation shows reality, the twin and the twin's std side by side.
 
 # %%
 idx = qr_sensors(Phi, 45)
@@ -319,14 +453,17 @@ HTML(anim.to_jshtml())
 
 # %% [markdown]
 # ## Summary
-# * Spatio-temporal fields are **compressible**: here 40 modes instead of 4,096 cells.
-# * POD gives the basis, DMD the spectral insight, and operator inference a fast predictive model.
-# * QR pivoting turns the basis into a **sensor-placement design** tool.
-# * ROM + Kalman filter = a twin that assimilates in about 10 ms per cycle, including
-#   rebuilding the full 4,096-cell field.
+# * A **mode** is a fixed spatial pattern; the SVD (POD) finds the few that carry most of the
+#   energy. The rod needs 3 modes for 98.8% of it; the tank needs 40 modes instead of 4,096 cells.
+# * POD gives the basis, DMD the decay rates and rotation frequencies, and operator inference a
+#   fast predictive model: a 40×40 matrix, 107× faster than the full model on an unseen run.
+# * QR pivoting turns the basis into a **sensor-placement** tool: condition number 3.5 for 25 QR
+#   sensors against 40.9 for 25 random ones.
+# * ROM + Kalman filter = a twin that assimilates in a few milliseconds per cycle on a laptop,
+#   including rebuilding the full 4,096-cell field.
 #
-# **Caveats (expert):** linear ROMs struggle with strongly advective, moving sharp fronts (the
-# Kolmogorov n-width problem). They are only as good as the training data's coverage. A change of
-# physics (a new κ, a leak) moves the field off the training manifold, and detecting exactly that
+# **Caveats:** linear ROMs struggle with strongly advective, moving sharp fronts (the Kolmogorov
+# n-width problem). They are only as good as the training data's coverage. A change of physics
+# (a new κ, a leak) moves the field away from anything seen in training, and detecting exactly that
 # is a job for the capstone (Chapter 6).
 #

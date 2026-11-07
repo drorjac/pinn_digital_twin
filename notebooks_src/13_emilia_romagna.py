@@ -2,37 +2,52 @@
 # # Chapter 13 · Project: the same twin in Emilia-Romagna (2021–22)
 # 2D · first run about 50 min (`python tools/italy_runs.py`), then cached · *Rain twin, part 7*
 #
-# A third network, and a third kind of sensor mix. Gothenburg had many links and a weak radar;
-# New York had few links and good stations. Emilia-Romagna, in northern Italy, has a region-wide
-# rain-gauge network, a sparse link network spread across it, and a radar that reads high:
+# **In plain words.** A third region, and the hardest test. Emilia-Romagna, in northern Italy, has
+# about 300 rain gauges, a sparse set of radio links and a radar that reads 50 % high, and its
+# data come once an hour instead of every 5 minutes. Does the rain twin still help? No. Even
+# after two bug fixes it stays behind a standard geostatistics map (kriging), in every storm. The
+# reason is the time step: a summer shower is born and dies within one hour, so a twin that
+# carries the rain from one hour to the next has nothing to carry.
+#
+# Gothenburg (Chapter 10) had many links and a weak radar; New York (Chapter 12) had few links
+# and good stations. Emilia-Romagna has a region-wide gauge network, sparse links spread across
+# it, and a radar that reads high:
 #
 # | letter | sensor | what it sees | count |
 # |---|---|---|---|
-# | **L** | commercial microwave links (OpenRainER), FieldSense RNN retrieval | path-averaged rain | about 130 per storm |
-# | **P** | regional rain gauges (ARPAE), four of FieldSense's five folds | rain in a bucket | about 250 |
+# | **L** | commercial microwave links (CMLs, Chapter 7) of the OpenRainER network; rain from signal loss by FieldSense's RNN | path-averaged rain | about 130 per storm |
+# | **P** | regional rain gauges of ARPAE (the regional environment agency), four of the five folds (below) | rain in a bucket | about 250 |
 # | **R** | the regional radar composite | rain rate on 2 km cells | observed every 6 km |
-# | | the fifth fold of gauges | **never assimilated**: it only scores | about 60 |
+# | | the fifth fold of gauges | **never assimilated** (never fed to the map): it only scores | about 60 |
 #
-# The data are FieldSense's inputs for its 10 Emilia-Romagna study storms (`projects/maps/multisensor`),
-# read by `raintwin.openrainer`. Two things differ from Chapters 10 and 12, and both come from the data:
+# The letter P stood for personal weather stations in Chapters 10 to 12; here it is the official
+# gauges, which enter the twin the same way, as point sensors. A mix is named by its letters (LPR:
+# all three).
+#
+# The data are FieldSense's inputs for its 10 Emilia-Romagna study storms
+# (`projects/maps/multisensor`), read by `raintwin.openrainer`. Two things differ from Chapters 10
+# and 12, and both come from the data:
 #
 # * **Everything is hourly.** The twin steps one hour at a time (`Storm.step_h = 1`). Its noise is
 #   scaled by the step, so no setting changes.
 # * **The region is large**: 270 × 140 km on 2 km cells, six times as many cells as Gothenburg's
-#   grid. Observing the radar every 4 km, as in Gothenburg, makes the full twin take 9 s per hour of
-#   data, so it observes the radar every 6 km (`radar_thin=3`). Section 5 measures what this costs.
+#   grid. Observing the radar every 4 km, as in Gothenburg, makes the full twin take 9 s per hour
+#   of data, so it observes the radar every 6 km (`radar_thin=3`). Section 5 measures what this
+#   costs.
 #
 # Every other setting is the one from Chapter 10.
 #
-# **Scoring.** FieldSense scores its maps here by 5-fold cross-validation over the gauges: a map
-# that uses gauges is made without one fold and read at that fold. The twin does the same, so every
-# mix with P runs five times per storm. The score is hourly NRMSE (RMSE over the mean gauge rain)
-# on exactly the 97 345 gauge-hours FieldSense ranks its maps on.
+# **Scoring.** FieldSense scores its maps by 5-fold cross-validation over the gauges. The gauges
+# are split into five groups (**folds**). Each fold in turn is held out: the map is made from the
+# other four and scored at the held-out one (Chapter 8's held-out gauges, done five times so
+# every gauge is scored once). The twin does the same, so every mix with P runs five times per
+# storm. The score is hourly **NRMSE** (RMSE over the mean gauge rain; lower is better), on
+# exactly the 97 345 gauge-hours FieldSense ranks its maps on.
 #
 # **Questions**
 # 1. With a dense gauge network, what does the twin add, and what do the links add?
 # 2. The radar reads about 50 % high. Can the twin learn that, and does it then come close to
-#    FieldSense's best map, kriging with external drift of the radar on the gauges (KED)?
+#    FieldSense's best map, KED (defined in section 2)?
 
 # %%
 import sys; sys.path.insert(0, "..")
@@ -90,14 +105,29 @@ np.fill_diagonal(dg, np.inf)
 print(f"median distance from a gauge to the next gauge: {np.median(dg.min(1)):.1f} km")
 
 # %% [markdown]
-# The opposite of Gothenburg in density. The 301 gauges inside the grid are about 5 km apart; the
-# 130 links are short and scattered, a few per 10 km in the middle of the plain and almost none in the
-# hills to the south-west. A fifth of the gauges (blue) is held out at a time, so a held-out gauge
-# usually has an assimilated gauge 5 to 10 km away, and a link within 5 km a bit less than half the time.
+# The colour is the radar's total over the 10 storms; black lines are links, orange dots the
+# assimilated gauges and blue triangles the held-out fold 0.
+#
+# The opposite of Gothenburg in density. The 301 gauges inside the grid are about 5 km apart. The
+# 130 links are short and scattered: a few per 10 km in the middle of the plain, almost none in
+# the hills to the south-west. A fifth of the gauges is held out at a time, so a held-out gauge
+# usually has an assimilated gauge 5 to 10 km away, and a link within 5 km a bit less than half
+# the time.
 #
 # ## 2. The static maps
-# FieldSense's own maps, scored as it scores them. The table reproduces its ranking
-# (`projects/maps/multisensor/results/merging/ranking_openrainer_heldout_gauges.csv`) to the last digit.
+# FieldSense's own maps, made afresh each hour with no memory, and scored as it scores them:
+#
+# | name | map |
+# |---|---|
+# | R | radar alone |
+# | C, G, CG | IDW (inverse-distance weighting, Chapter 7) of the links, of the gauges, of both |
+# | MFB | **mean-field bias**: the radar times one factor for the whole map, chosen so that it matches the links or gauges on average |
+# | KED | **kriging with external drift** (below) |
+#
+# The table reproduces FieldSense's ranking
+# (`projects/maps/multisensor/results/merging/ranking_openrainer_heldout_gauges.csv`) to the last
+# digit. `n` is the number of gauge-hours scored, `bias` the total map rain over total gauge rain
+# minus 1.
 
 # %%
 t = openrainer.fieldsense_table()
@@ -122,12 +152,46 @@ table = {f"static {v}": score(t[k].values) for k, v in STATIC.items()}
 print(pd.DataFrame(table).T.round(3).to_string())
 
 # %% [markdown]
-# The best map is the radar kriged on the gauges (KED, 1.27): the radar gives the pattern and the
-# gauges fix its level, which is 51 % too high. Gauges alone (1.58) are second-best family;
-# adding the links to KED makes it worse (1.42), and so does adding them to the gauge IDW (1.60).
-# The link map alone (2.07, only scored where it exists) is about as poor as the raw radar (2.21).
+# **Kriging and KED in one paragraph.** IDW weights each gauge by 1/distance², the same everywhere.
+# **Kriging** picks the weights from the data instead: it measures how fast rain at two gauges
+# stops being alike as they move apart, and weights accordingly. **KED** (kriging with external
+# drift) adds a known map as a trend. Here it fits gauge ≈ a + b·radar at the gauges, uses that on
+# the radar everywhere, and kriges what is left over. A toy with four gauges, a radar 50 % high,
+# and a held-out gauge under a shower:
+
+# %%
+ex_xg = np.array([0.0, 4.0, 11.0, 15.0])         # four gauges on a line [km]
+ex_truth_g = np.array([2.0, 5.0, 3.0, 1.0])     # what they read [mm/h]
+ex_radar_g = 1.5 * ex_truth_g                   # the radar reads 50 % high
+ex_x0, ex_truth0 = 7.5, 9.0                     # a held-out gauge under a shower...
+ex_radar0 = 1.5 * ex_truth0                     # ...that the radar sees, 50 % high
+ex_w = 1 / np.abs(ex_xg - ex_x0) ** 2           # IDW weights
+ex_w /= ex_w.sum()
+ex_b, ex_a = np.polyfit(ex_radar_g, ex_truth_g, 1)   # gauge = a + b * radar, by least squares
+print(f"fitted at the gauges: gauge = {ex_a:.2f} + {ex_b:.2f} x radar")
+print(f"at the held-out gauge (truth {ex_truth0:.1f} mm/h):")
+print(f"  radar                  {ex_radar0:5.2f}")
+print(f"  IDW of the gauges      {ex_w @ ex_truth_g:5.2f}")
+print(f"  KED: a + b x radar     {ex_a + ex_b * ex_radar0:5.2f}")
+
+# %% [markdown]
+# The fit learns that the radar is 1.5 times too high (b = 0.67) and the radar supplies the
+# shower that no gauge sits under. IDW cannot invent a shower between its gauges (3.6 against 9).
+# Here the radar is exactly 1.5 times the truth, so nothing is left to krige; in real data the
+# leftovers are kriged on top.
+#
+# On the real table: the best map is KED of the radar on the gauges (1.27). The radar gives the
+# pattern and the gauges fix its level, which is 51 % too high. Gauges alone (IDW, 1.58) are the
+# second-best family. Adding the links to KED makes it worse (1.42), and so does adding them to the
+# gauge IDW (1.60). The link map alone (2.07, scored only where it exists) is about as poor as the
+# raw radar (2.21).
 #
 # ## 3. The twin, same settings as Gothenburg
+# The twin is Chapter 10's ensemble Kalman filter (EnKF, Chapter 3): 40 copies of the rain field
+# that move with the storm and are pulled towards each reading. Its **mean** is their average; its
+# **now map** adds an IDW of what the mean misses at its sensors. `E-L` and `E-LP` are Chapter 10's
+# radar-error twin, which keeps the radar and makes its correction factor the state.
+#
 # One job per (mix, storm, fold) in `tools/italy_runs.py`. Each job keeps the twin at every gauge
 # cell; here the values are matched to FieldSense's rows, fold by fold.
 
@@ -153,14 +217,19 @@ T = pd.DataFrame(table).T
 print(T.loc[[k for k in T.index if not (k.startswith("twin") and ("+" in k or "4km" in k))]].round(3).to_string())
 
 # %% [markdown]
-# Out of the box, the twin is poor in Italy. Its best mix is the radar alone (2.02), barely better
-# than the raw radar and still 28 % high. Every mix that assimilates gauges or links is *worse* than
-# the radar-only twin: with gauges alone it is 35 % low (2.60), with everything 49 % high (2.12).
-# The radar-error twin, Chapter 10's best way to use the radar, ties the full twin (2.12). Nothing comes
-# near the gauge IDW (1.58), let alone KED.
+# Out of the box, the twin is poor in Italy.
+# * Its best mix is the radar alone (2.02), barely better than the raw radar (2.21) and still 28 %
+#   high.
+# * Every mix that assimilates gauges or links is *worse* than that: gauges alone 2.60 (35 % low),
+#   everything 2.12 (49 % high).
+# * The radar-error twin, Chapter 10's best way to use the radar, ties the full twin (2.12).
+# * Nothing comes near the gauge IDW (1.58), let alone KED (1.27).
 #
 # ## 4. Why the twin fails here
-# One storm, one fold, the gauge-only twin: what it believes at the gauges it assimilates, hour by hour.
+# One storm, one fold, the gauge-only twin: what it believes at the gauges it assimilates, hour by
+# hour. Left: the wettest gauge each hour (orange) and the twin at the same cells (blue; dashed
+# with the gauges observed in log space). Right: every gauge-hour, twin against gauge on log axes;
+# a perfect twin would sit on the grey diagonal.
 
 # %%
 s0 = openrainer.Storm(FIG_EVENT, hold_out=0)
@@ -204,30 +273,105 @@ print(f"radar / gauges per storm: median {ratio.median():.2f} (range {ratio.min(
 # %% [markdown]
 # Three things go wrong, and each one is visible above.
 #
-# **One update an hour cannot reach a shower.** In summer the wettest gauge reads 25 to 55 mm/h in
-# cells that appear and vanish within the hour. Between hours the twin's field relaxes towards
-# 0.1 mm/h, so before each update it is nearly dry. The gauges are observed in mm/h, and a nearly dry
-# ensemble barely varies in mm/h, so the Kalman gain is tiny: the twin never rises above about 10 mm/h,
-# even at the gauges it assimilates (NRMSE 3.33 there, 70 % low; left panel, solid line). In Gothenburg
-# the same twin got twelve updates an hour and could climb step by step. Observing the gauges in
-# log space, as the radar already is, makes the update linear in the state and lets one update move
-# the field by as much as it needs (dashed line, NRMSE 1.54 at its own gauges).
+# **1. One update an hour cannot reach a shower.** In summer the wettest gauge reads 25 to
+# 55 mm/h in cells that appear and vanish within the hour. Between hours the twin's field relaxes
+# towards 0.1 mm/h, so before each update it is nearly dry. The gauges are observed in mm/h, and a
+# nearly dry ensemble barely varies in mm/h, so the Kalman gain is tiny. The twin never rises above
+# about 10 mm/h, even at the gauges it assimilates (NRMSE 3.33 there, 70 % low; left panel, solid
+# line). In Gothenburg the same twin got twelve updates an hour and could climb step by step.
+# Observing the gauges in log space, as the radar already is, makes the update linear in the state
+# and lets one update move the field as far as it needs (dashed line, NRMSE 1.54 at its own
+# gauges).
 #
-# **The radar's bias never moves.** The twin estimates the radar's log-bias as part of its state, but
-# the bias has no process noise. After the first update, with about 1000 radar cells, its ensemble
-# spread collapses and it stays where it landed: 0.82 to 0.86 in every storm, i.e. "the radar reads
-# low", while the radar is 1.45 times the gauges in the median storm. This is a bug in the twin, not
-# a property of Italy, and it was there in Chapters 10 and 12 as well. A small random walk on the bias
-# (`q_bias=0.02` per 5 min, like the one on the velocity) lets it learn: 1.0 to 1.5, median 1.15.
+# **2. The radar's bias never moves.** The twin estimates the radar's log-bias b (the radar reads
+# $e^b$ times the rain) as part of its state, but the bias has no process noise: the filter
+# assumes it never changes. Then every update counts as more evidence for one fixed number, the
+# gain shrinks towards zero, and the estimate stops moving. A **random walk** fixes this: before
+# each update, the bias is allowed a small random step, so its uncertainty never reaches zero and
+# the filter keeps listening. A toy with the scalar Kalman filter of Chapter 2, a radar factor that
+# drifts from 0.85 to 1.45, and one noisy look at it per update:
+
+# %%
+ex_rng = np.random.default_rng(130)
+ex_n = 48                                                   # 48 hourly updates
+ex_true_b = np.log(np.linspace(0.85, 1.45, ex_n))           # the radar's true log-bias drifts
+ex_obs = ex_true_b + ex_rng.normal(0, 0.1, ex_n)            # each update: a noisy look at it
+ex_est = {}
+for ex_q in (0.0, 0.05):                                    # random-walk step (std) per update
+    ex_b, ex_P, ex_track = 0.0, 0.5 ** 2, []
+    for ex_y in ex_obs:
+        ex_P += ex_q ** 2                                   # predict: the bias may have moved
+        ex_K = ex_P / (ex_P + 0.1 ** 2)                     # Kalman gain
+        ex_b, ex_P = ex_b + ex_K * (ex_y - ex_b), (1 - ex_K) * ex_P
+        ex_track.append(ex_b)
+    ex_est[ex_q] = np.exp(ex_track)
+    print(f"step std {ex_q:.2f}: gain at the last update {ex_K:.2f}, final factor {ex_est[ex_q][-1]:.2f} "
+          f"(true {np.exp(ex_true_b[-1]):.2f})")
+ex_fig, ex_ax = plt.subplots(figsize=(8, 3.2))
+ex_ax.plot(np.exp(ex_true_b), color=viz.INK, lw=2.2, label="true radar factor")
+ex_ax.plot(np.exp(ex_obs), ".", color=viz.DATA, ms=4, label="what each update sees")
+ex_ax.plot(ex_est[0.0], color=viz.MUTED, lw=1.8, label="no process noise (frozen)")
+ex_ax.plot(ex_est[0.05], color=viz.TWIN, lw=1.8, label="random walk")
+ex_ax.set(xlabel="update", ylabel="radar factor", title="Learning a drifting radar bias")
+ex_ax.legend(fontsize=8)
+plt.show()
+
+# %% [markdown]
+# Without process noise the gain falls to 0.02 and the estimate lags far behind (1.12 against a
+# true 1.45). With the random walk the gain stays at 0.39 and the estimate follows. The real twin
+# is worse than the toy: its first update sees about 1000 radar cells at once, so its ensemble
+# spread collapses straight away. The factor stays where it landed, 0.82 to 0.86 in every storm,
+# i.e. "the radar reads low", while the radar is 1.45 times the gauges in the median storm. This
+# is a bug in the twin, not a property of Italy, and it was there in Chapters 10 and 12 as well.
+# A small random walk on the bias (`q_bias=0.02` per 5 min, like the one on the velocity) lets it
+# learn: 1.0 to 1.5, median 1.15.
 #
-# **An hour is too long for the twin's motion.** The twin's value in Gothenburg came from carrying
-# the field from one 5-min step to the next. Summer showers grow, move and die within the hour, so
-# last hour's field says little about this hour's: the forecast step
-# adds almost nothing, and the twin is left as an interpolator. As an interpolator it is worse than
-# IDW: its corrections spread with a 6 km noise scale and a 15 km localisation, and between gauges they
-# fall back to a nearly dry background, where IDW copies the nearest gauge.
+# **3. An hour is too long for the twin's motion.** The twin's value in Gothenburg came from
+# carrying the field from one 5-min step to the next. A toy shows what an hourly step does to
+# that: showers at one point, each living 30 minutes, seen every 5 minutes and as hourly means.
+# How much does one step say about the next?
+
+# %%
+ex_rng = np.random.default_rng(13)
+ex_t = np.arange(0, 24 * 60 * 20, 5)                       # 20 days of 5-min steps [min]
+ex_rain = np.zeros(ex_t.size)
+for ex_s in ex_rng.uniform(0, ex_t[-1] - 30, 160):        # 160 showers, each lives 30 min
+    ex_age = ex_t - ex_s
+    ex_on = (ex_age >= 0) & (ex_age < 30)
+    ex_rain[ex_on] += 20 * np.sin(np.pi * ex_age[ex_on] / 30)   # rises and dies within 30 min
+ex_hourly = ex_rain.reshape(-1, 12).mean(1)               # hourly mean rate, as in these data
+
+
+def ex_lag1(r):
+    """Correlation of each step with the next one: how much a step says about the next."""
+    return np.corrcoef(r[:-1], r[1:])[0, 1]
+
+
+print(f"step-to-step correlation: 5-min steps {ex_lag1(ex_rain):.2f}, hourly steps {ex_lag1(ex_hourly):.2f}")
+ex_fig, ex_ax = plt.subplots(figsize=(9, 3))
+ex_m = ex_t < 24 * 60
+ex_ax.plot(ex_t[ex_m] / 60, ex_rain[ex_m], color=viz.DATA, lw=1.2, label="every 5 min")
+ex_ax.stairs(ex_hourly[:24], np.arange(25), color=viz.TWIN, lw=1.8, label="hourly mean")
+ex_ax.set(xlabel="hour", ylabel="rain at one point [mm/h]",
+          title="30-minute showers, seen every 5 min and every hour (first day)")
+ex_ax.legend(fontsize=8)
+plt.show()
+
+# %% [markdown]
+# Every 5 minutes, a shower is seen over six steps and each step predicts the next well
+# (correlation 0.88). Every hour, a shower falls into one step or two, and the next hour is
+# unrelated (correlation about 0). Carrying last hour's field forward then adds nothing.
+#
+# That is what happens to the twin. Summer showers grow, move and die within the hour, so last
+# hour's field says little about this hour's. The forecast step adds almost nothing, and the twin
+# is left as an interpolator. As an interpolator it is worse than IDW: its corrections spread with
+# a 6 km noise scale and a 15 km localisation, and between gauges they fall back to a nearly dry
+# background, where IDW copies the nearest gauge.
 #
 # ## 5. Two fixes, and the cost of the coarse radar
+# A `+` mix has both fixes: gauges observed in log space and a random walk on the radar bias.
+# `R-4km` is the radar-only twin with the radar observed every 4 km, as in Gothenburg. In the
+# chart, orange bars are FieldSense's static maps and blue bars twins.
 
 # %%
 rows = ["static R", "static G (gauges, IDW)", "static KED: R + gauges", "twin R (mean)", "twin R-4km (mean)",
@@ -254,16 +398,18 @@ viz.save(fig, "13_scores.png")
 plt.show()
 
 # %% [markdown]
-# With both fixes (`P+`, `LPR+`: gauges in log space, radar bias with a random walk) the full twin
-# improves from 2.12 to 1.93 and its bias from +49 % to +10 %; the gauge-only twin from 2.60 to 2.30.
-# That makes the full twin the best twin and better than the raw radar, but it is still behind the
-# gauge IDW (1.58) and far behind KED (1.27).
+# With both fixes the full twin improves from 2.12 to **1.93** and its bias from +49 % to +10 %;
+# the gauge-only twin from 2.60 to 2.30. That makes the full twin the best twin and better than
+# the raw radar, but still behind the gauge IDW (1.58) and far behind KED (1.27).
 #
 # The coarse radar (every 6 km instead of 4 km) is not the reason: the radar-only twin with the
-# Gothenburg spacing scores 2.00 against 2.02. (On the storm of section 4 alone the difference looked
-# larger, 1.92 against 2.21; over all 10 storms it is 0.02.)
+# Gothenburg spacing scores 2.00 against 2.02. (On the storm of section 4 alone the difference
+# looked larger, 1.92 against 2.21; over all 10 storms it is 0.02.)
 #
 # ## 6. Near the links and far from them, storm by storm
+# First, every map scored separately at gauges within 5 km of a link and further away. Then each
+# storm on its own, with a bootstrap over storms (resampling the 10 storms with replacement) for
+# the gap between the fixed twin and KED.
 
 # %%
 near = t.km_to_link.values <= 5
@@ -294,15 +440,19 @@ d = PS["twin LPR+"] - PS["radar"]
 print(f"twin LPR+ - radar: {d.mean():+.3f}; twin better in {(d < 0).sum()} of {len(d)} storms")
 
 # %% [markdown]
-# The links do not help the twin even where they are: within 5 km of a link the fixed twin scores
-# 1.92, further away 1.95. KED, which uses no links, is better on both sides (1.20 and 1.32).
-#
-# Storm by storm, the fixed twin beats the raw radar in 8 of 10 storms and the gauge IDW in one
-# (30 August). It never beats KED: on average it is 0.65 worse (95 % interval over storms 0.44 to
-# 0.91). Two storms, 6 August and 30 August, have NRMSE above 3 for every map: they are the two
-# driest (0.21 and 0.37 mm/h at the gauges), and a few local showers dominate their error.
+# * **The links do not help the twin even where they are.** Within 5 km of a link the fixed twin
+#   scores 1.92, further away 1.95. KED, which uses no links, is better on both sides (1.20 and
+#   1.32).
+# * **Storm by storm**, the fixed twin beats the raw radar in 8 of 10 storms and the gauge IDW in
+#   one (30 August). It never beats KED: on average it is 0.65 worse (95 % interval over storms
+#   0.44 to 0.91).
+# * Two storms, 6 August and 30 August, have NRMSE above 3 for every map. They are the two driest
+#   (0.21 and 0.37 mm/h at the gauges), and a few local showers dominate their error.
 #
 # ## 7. One storm in the twin
+# The heaviest hour of the storm of 17 August 2022, all on one colour scale. Triangles are the
+# held-out gauges, filled with their own reading: a good map has the same colour around each
+# triangle as inside it.
 
 # %%
 d0 = np.load(CACHE / f"LPR+_{FIG_EVENT}_f0.npz")
@@ -327,28 +477,26 @@ viz.save(fig, "13_maps.png")
 plt.show()
 
 # %% [markdown]
-# The radar shows a wide band of rain with embedded cells. The links-only twin has rain only along
-# the links, with white speckle where the now map's correction is negative and is clipped to zero.
-# The gauge-only twin is a field of gauge-sized blobs: in log space each gauge pulls its own few cells
-# to its value, and between gauges the field falls back towards the dry background. With the radar
-# the band comes back, but with the same blobs on top.
+# * The radar shows a wide band of rain with embedded cells.
+# * The links-only twin has rain only along the links, with white speckle where the now map's
+#   correction is negative and is clipped to zero.
+# * The gauge-only twin is a field of gauge-sized blobs: in log space each gauge pulls its own few
+#   cells to its value, and between gauges the field falls back towards the dry background.
+# * With the radar the band comes back, but with the same blobs on top.
 #
-# ## Conclusions
-# * The twin built on Gothenburg's 5-minute data does not transfer to hourly data with a dense gauge
-#   network. Untuned, its best map (radar only, 2.02) barely beats the raw radar (2.21); adding gauges
-#   or links makes it worse. FieldSense's KED (1.27) and even the gauge IDW (1.58) are far better.
-# * Two of the three causes are fixable and were fixed here: point sensors should be observed in log
-#   space when the twin may be far from them (one update must cover a shower), and a sensor's bias
-#   needs a random walk, or it freezes at its first estimate. Fixed, the full twin reaches 1.93 with
-#   a +10 % bias: the best twin, still well behind KED in every storm.
-# * The third cause is the data. A twin earns its keep by carrying the field through time; at one
-#   step an hour, summer showers do not survive from one step to the next, and the twin is an
-#   interpolator with a worse spatial model than kriging. Where the time step is long compared with
-#   the life of a rain cell, a static merge is the right tool.
-# * The links add nothing in Emilia-Romagna, to the twin or to FieldSense's merges, with 300 gauges
-#   5 km apart. This matches FieldSense's finding for this network.
-# * The frozen radar bias is in Chapters 10 and 12 as well, so their "learned radar bias" was the
-#   first update's estimate. Their section 6 reruns them with both fixes: in Gothenburg the now
-#   map does not change (1.06), and in New York the unfrozen bias runs off and the twin gets
-#   worse (0.58 to 0.84). The random walk helps only where other sensors pin the rain level, as
-#   300 gauges do here.
+# ## Summary
+# * **The twin does not transfer to hourly data with a dense gauge network.** Untuned, its best map
+#   (radar only, 2.02) barely beats the raw radar (2.21); adding gauges or links makes it worse.
+#   FieldSense's KED (1.27) and even the gauge IDW (1.58) are far better.
+# * **Two causes are fixable.** Observe point sensors in log space, so one update can reach a
+#   shower; give a sensor's bias a random walk, or it freezes at its first estimate. Fixed, the
+#   full twin reaches 1.93 with a +10 % bias: the best twin, still behind KED in every storm.
+# * **The third cause is the data.** A twin earns its keep by carrying the field through time. At
+#   one step an hour, showers do not survive from step to step (toy: correlation 0.88 at 5 min,
+#   about 0 at 1 h), and the twin is an interpolator with a worse spatial model than kriging. When
+#   the time step is long compared with the life of a rain cell, a static merge is the right tool.
+# * **The links add nothing here**, to the twin or to FieldSense's merges, with 300 gauges 5 km
+#   apart. This matches FieldSense's finding for this network.
+# * **The frozen bias was in Chapters 10 and 12 too.** Rerun with both fixes, Gothenburg's now map
+#   does not change (1.06), and in New York the unfrozen bias runs off (0.58 to 0.84). The random
+#   walk helps only where other sensors pin the rain level, as 300 gauges do here.
