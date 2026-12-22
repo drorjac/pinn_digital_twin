@@ -1,4 +1,4 @@
-# Adversarial analysis of the distilled rain-map student (chapter 11)
+# Worst-case robustness of the distilled rain-map student (chapter 11)
 
 This folder asks what an attacker who controls the **link data** can do to chapter 11's student: the U-Net in
 `raintwin/distill.py` that turns link and station maps (Gothenburg, OpenMRG, 2 km, 5 min) into the rain map of a
@@ -6,7 +6,7 @@ teacher, here the RCP product (`cache/ch11_RCP_s{0,1,2}.pt`, the 3 seeds average
 rain**, i.e. cells the clean student puts at >= 5 mm/h read below 5 mm/h. Three attacks: test-time **evasion**,
 training-time **poisoning**, and **model extraction**, where the attacker copies the student with the project's own
 distillation code (`distill.train`). The code imports `raintwin` and reads the FieldSense cube; it changes nothing
-outside `security/`. Chapter 11 contains no attack experiments; this is a separate worst-case analysis of its model.
+outside `worst_case_robustness/`. Chapter 11 contains no attack experiments; this is a separate worst-case analysis of its model.
 
 **All numbers here are a small run** (CPU, ~1.5 h): 100 attacked test steps, defenses trained 10 epochs (the
 project trains 25), copies and poisoned students trained 6 epochs, one seed. Full commands are under "How to run".
@@ -120,12 +120,12 @@ Short version (details: [`threat_model.md`](threat_model.md)):
 
 ```bash
 cd ~/PycharmProjects/pinn_digital_twins
-~/miniforge3/bin/python3 -m security.run_all            # quick check (~20 min)
-~/miniforge3/bin/python3 -m security.run_all --small    # the reported run (~1.5 h on 8 cores)
-~/miniforge3/bin/python3 -m security.evasion full       # later: 25-epoch defenses, 400 steps, PGD-50 x 3 (hours)
+~/miniforge3/bin/python3 -m worst_case_robustness.run_all            # quick check (~20 min)
+~/miniforge3/bin/python3 -m worst_case_robustness.run_all --small    # the reported run (~1.5 h on 8 cores)
+~/miniforge3/bin/python3 -m worst_case_robustness.evasion full       # later: 25-epoch defenses, 400 steps, PGD-50 x 3 (hours)
 ```
 Needs the FieldSense cube `data/outputs/_multisensor_nowcasting/openmrg` (read only) and chapter 11's
-`cache/teacher_openmrg.npz` and `cache/ch11_RCP_s*.pt`. Weights trained here go to `security/cache/` (gitignored).
+`cache/teacher_openmrg.npz` and `cache/ch11_RCP_s*.pt`. Weights trained here go to `worst_case_robustness/cache/` (gitignored).
 
 ## Limitations
 

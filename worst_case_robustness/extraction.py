@@ -14,7 +14,7 @@ Measured on the test events: agreement of the copy's map with the victim's (corr
 maps, wet/dry agreement), and transfer: PGD crafted on the copy to hide heavy rain, scored on the victim, next
 to white-box PGD and random noise on the victim.
 
-    python -m security.extraction [quick]
+    python -m worst_case_robustness.extraction [quick]
 """
 import sys
 
@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from security import common as C
+from worst_case_robustness import common as C
 
 
 def answers(victim, X, kind, batch=256):

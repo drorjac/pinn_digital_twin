@@ -11,9 +11,9 @@ Scores  share of heavy cells pushed below 5 mm/h (missed), mean rain drop on tho
 Checks  huge budgets (eps 50 mm/h, PGD-60) against the ceiling "every link reports 0 mm/h" (the stations still
         see the rain, so 100 % is not reachable from the links alone); transfer from control vs white-box
 
-    python -m security.evasion                 # small run (reported): 100 steps, defenses trained 10 epochs
-    python -m security.evasion quick           # 40 steps, defenses trained 3 epochs
-    python -m security.evasion full            # 400 steps, defenses trained 25 epochs, PGD-50 x 3 restarts
+    python -m worst_case_robustness.evasion                 # small run (reported): 100 steps, defenses trained 10 epochs
+    python -m worst_case_robustness.evasion quick           # 40 steps, defenses trained 3 epochs
+    python -m worst_case_robustness.evasion full            # 400 steps, defenses trained 25 epochs, PGD-50 x 3 restarts
 """
 import sys
 
@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from security import common as C
+from worst_case_robustness import common as C
 
 
 def run(mode="small"):

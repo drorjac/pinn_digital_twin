@@ -18,7 +18,7 @@ Training: raintwin.distill.train (the project's code), seed 0, EPOCHS epochs, no
 Scored on the test events against the clean-trained student of the same settings; "clean_seed1" (a clean student
 with another seed) is the noise floor: how much two clean trainings disagree on the same heavy cells.
 
-    python -m security.poisoning [quick]
+    python -m worst_case_robustness.poisoning [quick]
 """
 import sys
 
@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from security import common as C
+from worst_case_robustness import common as C
 
 P_CH = [i * 4 + 2 for i in range(3)]
 PI_CH = [i * 4 + 3 for i in range(3)]
