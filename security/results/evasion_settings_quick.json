@@ -1,0 +1,23 @@
+{
+ "mode": "quick",
+ "n_steps": 40,
+ "epochs": 3,
+ "eps": [
+  1.0,
+  5.0
+ ],
+ "steps": 10,
+ "restarts": 1,
+ "step_sample_seed": 0,
+ "attack_seed": 0,
+ "heavy_mmh": 5.0,
+ "quant_mmh": 0.1,
+ "coarse_cells": 4,
+ "rmax_mmh": 24.981172561645508,
+ "defenses": {
+  "noise_mmh": 1.0,
+  "adv_eps_mmh": 1.0,
+  "adv_steps": 3,
+  "seed": 0
+ }
+}

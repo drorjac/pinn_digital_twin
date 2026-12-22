@@ -1,0 +1,5 @@
+model,gauge_nrmse,gauge_corr,bias
+project,1.0189,0.8563,-0.0042
+control,1.1469,0.8396,-0.2244
+noise,1.1943,0.8375,-0.2983
+adv,1.292,0.8394,-0.3661

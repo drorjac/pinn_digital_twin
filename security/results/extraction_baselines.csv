@@ -1,0 +1,5 @@
+setting,eps,whitebox_missed,random_missed,whitebox_drop_pct
+free,2.0,0.2913,0.0672,15.9956
+free,5.0,0.4753,0.2026,33.3713
+physical,2.0,0.2549,0.1134,14.0623
+physical,5.0,0.4503,0.2298,31.0411

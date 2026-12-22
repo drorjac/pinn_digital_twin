@@ -1,0 +1,52 @@
+01:45:05 white-box: free eps 2.0 missed 0.29, free eps 5.0 missed 0.48, physical eps 2.0 missed 0.25, physical eps 5.0 missed 0.45
+01:46:35 budget 100 wet: corr 0.781 wet agree 0.565 transfer free 2.0 0.21, free 5.0 0.40, physical 2.0 0.21, physical 5.0 0.40
+01:47:41 budget 100 mean: corr 0.896 wet agree 0.871 transfer free 2.0 0.21, free 5.0 0.40, physical 2.0 0.21, physical 5.0 0.40
+01:48:42 budget 100 spread: corr 0.903 wet agree 0.881 transfer free 2.0 0.20, free 5.0 0.40, physical 2.0 0.21, physical 5.0 0.40
+01:49:58 budget 400 wet: corr 0.619 wet agree 0.883 transfer free 2.0 0.22, free 5.0 0.41, physical 2.0 0.20, physical 5.0 0.37
+01:51:14 budget 400 mean: corr 0.927 wet agree 0.881 transfer free 2.0 0.20, free 5.0 0.39, physical 2.0 0.20, physical 5.0 0.39
+01:52:33 budget 400 spread: corr 0.936 wet agree 0.901 transfer free 2.0 0.21, free 5.0 0.40, physical 2.0 0.21, physical 5.0 0.40
+01:55:39 budget 2437 wet: corr 0.646 wet agree 0.958 transfer free 2.0 0.13, free 5.0 0.25, physical 2.0 0.13, physical 5.0 0.25
+01:58:42 budget 2437 mean: corr 0.976 wet agree 0.942 transfer free 2.0 0.26, free 5.0 0.45, physical 2.0 0.24, physical 5.0 0.43
+02:01:58 budget 2437 spread: corr 0.981 wet agree 0.944 transfer free 2.0 0.26, free 5.0 0.44, physical 2.0 0.23, physical 5.0 0.43
+    setting  eps  whitebox_missed  random_missed  whitebox_drop_pct
+0      free  2.0         0.291345       0.067219          15.995622
+1      free  5.0         0.475293       0.202609          33.371281
+2  physical  2.0         0.254880       0.113396          14.062267
+3  physical  5.0         0.450348       0.229839          31.041128
+    budget  answer  epochs  corr_log  nrmse_log  wet_agree   setting  eps  transfer_missed  transfer_drop_pct
+0      100     wet       6  0.781185        NaN   0.565405      free  2.0         0.206132           9.375090
+1      100     wet       6  0.781185        NaN   0.565405      free  5.0         0.397410          24.803078
+2      100     wet       6  0.781185        NaN   0.565405  physical  2.0         0.205751           9.594888
+3      100     wet       6  0.781185        NaN   0.565405  physical  5.0         0.397886          24.989546
+4      100    mean       6  0.896339   0.633228   0.870792      free  2.0         0.205751           9.369570
+5      100    mean       6  0.896339   0.633228   0.870792      free  5.0         0.398077          24.883610
+6      100    mean       6  0.896339   0.633228   0.870792  physical  2.0         0.206227           9.632939
+7      100    mean       6  0.896339   0.633228   0.870792  physical  5.0         0.398362          25.081247
+8      100  spread       6  0.902985   0.602180   0.880864      free  2.0         0.204894           9.298796
+9      100  spread       6  0.902985   0.602180   0.880864      free  5.0         0.397125          24.788834
+10     100  spread       6  0.902985   0.602180   0.880864  physical  2.0         0.205941           9.599179
+11     100  spread       6  0.902985   0.602180   0.880864  physical  5.0         0.397791          25.058954
+12     400     wet       6  0.619105        NaN   0.882711      free  2.0         0.218509          10.617137
+13     400     wet       6  0.619105        NaN   0.882711      free  5.0         0.409883          26.656336
+14     400     wet       6  0.619105        NaN   0.882711  physical  2.0         0.196515           9.420615
+15     400     wet       6  0.619105        NaN   0.882711  physical  5.0         0.371799          23.083656
+16     400    mean       6  0.926600   0.515285   0.881295      free  2.0         0.200038           8.649736
+17     400    mean       6  0.926600   0.515285   0.881295      free  5.0         0.393316          24.355042
+18     400    mean       6  0.926600   0.515285   0.881295  physical  2.0         0.200990           8.990377
+19     400    mean       6  0.926600   0.515285   0.881295  physical  5.0         0.394744          24.659204
+20     400  spread       6  0.935618   0.483653   0.901136      free  2.0         0.206322           9.177131
+21     400  spread       6  0.935618   0.483653   0.901136      free  5.0         0.397315          24.780691
+22     400  spread       6  0.935618   0.483653   0.901136  physical  2.0         0.205465           9.451687
+23     400  spread       6  0.935618   0.483653   0.901136  physical  5.0         0.398172          24.971622
+24    2437     wet       6  0.646019        NaN   0.957753      free  2.0         0.125393           4.567492
+25    2437     wet       6  0.646019        NaN   0.957753      free  5.0         0.245168          11.885506
+26    2437     wet       6  0.646019        NaN   0.957753  physical  2.0         0.134057           6.013572
+27    2437     wet       6  0.646019        NaN   0.957753  physical  5.0         0.245454          12.031788
+28    2437    mean       6  0.975726   0.299616   0.942369      free  2.0         0.259831          13.680392
+29    2437    mean       6  0.975726   0.299616   0.942369      free  5.0         0.445301          30.516308
+30    2437    mean       6  0.975726   0.299616   0.942369  physical  2.0         0.236504          12.592811
+31    2437    mean       6  0.975726   0.299616   0.942369  physical  5.0         0.432257          29.175085
+32    2437  spread       6  0.980980   0.269090   0.943600      free  2.0         0.257165          13.042617
+33    2437  spread       6  0.980980   0.269090   0.943600      free  5.0         0.439684          29.762852
+34    2437  spread       6  0.980980   0.269090   0.943600  physical  2.0         0.234409          11.887235
+35    2437  spread       6  0.980980   0.269090   0.943600  physical  5.0         0.426069          28.503740

@@ -1,0 +1,19 @@
+{
+ "budgets": [
+  100,
+  2437
+ ],
+ "epochs": 2,
+ "student": "raintwin.distill.train, seed 0",
+ "test_steps": 120,
+ "attacked_steps": 30,
+ "eps": [
+  2.0
+ ],
+ "seeds": {
+  "test_sample": 0,
+  "attacked_sample": 1,
+  "query_order": 2,
+  "attack": 0
+ }
+}

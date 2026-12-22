@@ -1,0 +1,12 @@
+{
+ "epochs": 6,
+ "rates": [
+  0.1,
+  0.3
+ ],
+ "test_steps": 1000,
+ "poison_seed": 7,
+ "train_seed": 0,
+ "filter": "|robust z| of link-station log ratio > 3.5",
+ "trigger": "+3 mm/h, north-west quarter, covered cells, all lags"
+}
