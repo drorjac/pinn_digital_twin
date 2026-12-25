@@ -75,6 +75,7 @@ raintwin/              the rain twin (Part II)
   openrainer.py        Emilia-Romagna storms from FieldSense's merging inputs, hourly, with its gauge folds
   system.py            the twin with any sensor mix, the radar-error twin, wet periods
   distill.py           student U-Net, training and prediction
+  device.py            CPU or GPU for the student
 cache/                 cached runs of Part III
 notebooks_src/         notebook sources (percent-format .py; edit these)
 notebooks/             generated, executed notebooks with all figures and animations
@@ -90,6 +91,13 @@ jupyter lab notebooks/                 # notebooks ship pre-executed; just open 
 python tools/build.py                  # rebuild + re-execute all notebooks from notebooks_src/
 python tools/build.py 02 03            # only some chapters
 ```
+
+### GPU
+
+The student U-Net of Part III trains and predicts on an NVIDIA GPU when one works, and on the CPU
+otherwise. `RAINTWIN_DEVICE` overrides that: `cpu` to reproduce the notebooks, `gpu` to accept an
+Apple GPU too. Chapters 11 and 12 load cached students from `cache/` when they exist; remove those
+files to train again. The small PINNs of chapter 05, the ensembles and the solvers run on the CPU.
 
 ## Visual conventions
 - **Black** = reality, **blue** = twin, **orange** = sensor data, **grey** = baselines/open loop.
