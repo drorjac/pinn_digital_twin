@@ -11,6 +11,8 @@ import numpy as np
 import torch
 from torch import nn
 
+from .device import pick_device
+
 INPUTS = ("C", "Ci", "P", "Pi")        # cube channels: link IDW map + coverage, station map + coverage
 LAGS = (0, 1, 2)                       # steps back in time
 
@@ -61,13 +63,15 @@ class Student(nn.Module):
 
 
 def train(X, Y, M=None, Xv=None, Yv=None, Mv=None, epochs=25, batch=64, lr=2e-3, seed=0,
-          width=32, log=print):
+          width=32, log=print, device="auto"):
     """Fit a Student to targets Y (n, cout, ny, nx), already in log1p units. M: optional mask
     (n, 1, ny, nx) of cells that count in the loss (e.g. where the teacher is defined).
-    Returns the model with the best validation loss."""
+    Returns the model with the best validation loss, on the CPU. The data stay on the CPU and
+    each batch moves to `device` (see raintwin/device.py)."""
+    dev = pick_device(device)
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
-    net = Student(X.shape[1], Y.shape[1], width)
+    net = Student(X.shape[1], Y.shape[1], width).to(dev)
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs)
     Xt, Yt = torch.from_numpy(X), torch.from_numpy(Y)
@@ -84,7 +88,7 @@ def train(X, Y, M=None, Xv=None, Yv=None, Mv=None, epochs=25, batch=64, lr=2e-3,
         for i in range(0, len(X), batch):
             b = perm[i:i + batch]
             opt.zero_grad()
-            l = loss_on(Xt[b], Yt[b], Mt[b])
+            l = loss_on(Xt[b].to(dev), Yt[b].to(dev), Mt[b].to(dev))
             l.backward()
             opt.step()
             tot += l.item() * len(b)
@@ -99,24 +103,30 @@ def train(X, Y, M=None, Xv=None, Yv=None, Mv=None, epochs=25, batch=64, lr=2e-3,
     if best_state is not None:
         net.load_state_dict(best_state)
     net.history = np.array(hist)
-    return net
+    return net.to("cpu")
 
 
 @torch.no_grad()
 def evaluate_loss(net, X, Y, M=None, batch=256):
+    """Masked mean squared error, computed where the network is."""
     net.eval()
+    dev = next(net.parameters()).device
     num = den = 0.0
     for i in range(0, len(X), batch):
         xb, yb = torch.from_numpy(X[i:i + batch]), torch.from_numpy(Y[i:i + batch])
         mb = torch.from_numpy(M[i:i + batch]) if M is not None else torch.ones_like(yb[:, :1])
+        xb, yb, mb = xb.to(dev), yb.to(dev), mb.to(dev)
         num += (((net(xb) - yb) ** 2) * mb).sum().item()
         den += mb.sum().item() * yb.shape[1]
     return num / max(den, 1)
 
 
 @torch.no_grad()
-def predict(net, X, batch=256):
-    """Rain maps (n, cout, ny, nx) in mm/h from log1p outputs."""
-    net.eval()
-    out = [net(torch.from_numpy(X[i:i + batch])).numpy() for i in range(0, len(X), batch)]
+def predict(net, X, batch=256, device="auto"):
+    """Rain maps (n, cout, ny, nx) in mm/h from log1p outputs. Leaves the network on the CPU."""
+    dev = pick_device(device)
+    net.to(dev).eval()
+    out = [net(torch.from_numpy(X[i:i + batch]).to(dev)).cpu().numpy()
+           for i in range(0, len(X), batch)]
+    net.to("cpu")
     return np.expm1(np.clip(np.concatenate(out), 0, None))
